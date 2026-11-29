@@ -9,7 +9,7 @@ from renderer import ROOT, TZ, now, render, render_news_detail, render_event_det
 from store import Store, Conflict, atomic_json, CHOICE_SETTINGS, NEWS_SETTINGS, NEWS_SOURCES, setting_value, initialize_data
 
 import news_fetch, news_sources
-from news_fetch import BROWSER_UA, AI_KW, NAV_WORDS, GITHUB_PLACE, NEWS_INTERVAL
+from news_fetch import BROWSER_UA, AI_KW, NAV_WORDS, GITHUB_PLACE
 
 
 import pages
@@ -25,6 +25,8 @@ LOG=logging.getLogger('kindle')
 PORT=8766
 BUILD='1.0.0'   # 版本号只升不降：手机端能看到设备当前跑的是哪一版
 STANDBY_BATTERY_SECONDS=30
+DETAIL_MAX_PAGES=3   # 资讯详情页最多几页
+
 
 
 class TouchTap:
@@ -608,8 +610,11 @@ class Application:
             finally:
                 with self.lock: self.state['news_refreshing']=False
                 if not self.standby.is_set(): self.redraw.set()
-            # 30 分钟抓一轮（1800 秒）；改这个数字就能调整抓取周期
-            self.news_wake.wait(1800)
+            # 资讯刷新周期跟随设置「刷新周期」：15/30/60 分钟，默认 30
+            # 写法与 module_loop 第 625 行一致；配置读取失败不能让线程退出，退回默认 30
+            try: interval=int(self.store.read().get('settings',{}).get('module_interval',30))
+            except Exception: interval=30
+            self.news_wake.wait(max(1,interval)*60)
             self.news_wake.clear()
 
     def module_loop(self):
@@ -641,7 +646,7 @@ class Application:
         item['content']=modules.detail_body(item,cached,loading=loading)
         item['detail_loading']=loading
         self.news_item=item
-        self.news_pages=paginate(item['content'],size=24,per_page=16)
+        self.news_pages=paginate(item['content'],size=24,per_page=16,max_pages=DETAIL_MAX_PAGES)
         self.news_page=0; self.mode='news'; self.redraw.set()
         with self.detail_lock:
             self.detail_generation+=1
@@ -707,9 +712,9 @@ class Application:
         self.config=new; self.note_activity()
         before=old.get('settings',{}); after=new['settings']
         if old.get('city')!=new.get('city') or before.get('weather_interval')!=after['weather_interval']: self.weather_wake.set()
-        # 开关了任何一个来源（或换了中间模块）都立刻重抓一次，不用等下一轮 30 分钟
-        if any(before.get(k)!=after.get(k) for k in ('panel_module',)+ui.NEWS_KEYS): self.news_wake.set()
-        if any(before.get(k)!=after.get(k) for k in ('panel_module','module_interval')+ui.NEWS_KEYS): self.module_wake.set()
+        # 开关来源、换中间模块、改刷新周期，都立刻唤醒资讯与模块线程重抓一次，不用等下一轮
+        if any(before.get(k)!=after.get(k) for k in ('panel_module','module_interval')+ui.NEWS_KEYS):
+            self.news_wake.set(); self.module_wake.set()
         if before.get('carousel_seconds')!=after.get('carousel_seconds'): self.news_carousel_at=time.monotonic()
         if self.mode in ('module','news_history','news','module_picker'): self.requests.put('dashboard')
         self.redraw.set()
@@ -1114,7 +1119,7 @@ class Application:
                     and self.news_item and self.news_item.get('source')=='微博热搜'
                     and self.modules.detail_key(self.news_item)==self.modules.detail_key(action[2])):
                 self.news_item=action[2]
-                self.news_pages=paginate(self.news_item['content'],size=24,per_page=16)
+                self.news_pages=paginate(self.news_item['content'],size=24,per_page=16,max_pages=DETAIL_MAX_PAGES)
                 self.news_page=min(self.news_page,len(self.news_pages)-1)
                 self.redraw.set()
             return
@@ -1317,7 +1322,7 @@ class Application:
                 if self.news_item.get('source')=='GitHub中文':
                     # 仓库条目：点进去先看到仓库全名和链接，下面才是这个仓库是干什么的中文介绍
                     body=self.news_item.get('name','')+'\n'+self.news_item.get('url','')+'\n\n'+body
-                self.news_pages=paginate(body,size=24,per_page=16)
+                self.news_pages=paginate(body,size=24,per_page=16,max_pages=DETAIL_MAX_PAGES)
                 self.news_page=0; self.mode='news'; self.redraw.set()
         elif action=='weibo_detail_refresh' and self.mode=='news':
             if self.news_item and not self.news_item.get('detail_loading'):
@@ -1894,8 +1899,11 @@ def main():
             # 再打开一个，只有它应该回来
             store.change(revision,'setting',dict(key='news_gitcn',value=True))
             assert [row['source'] for row in ui.enabled_news(store.read(),every)]==['GitHub中文']
-            # 已废弃的东方财富开关不该再出现在配置里
-            assert 'news_eastmoney' not in store.read()['settings']
+            # 废弃的设置键在读取时被自动清理（原东方财富已随源删除而失效，改为通用校验）
+            raw=json.loads(path.read_text(encoding='utf-8'))
+            raw.setdefault('settings',{})['news_removed_demo']=True
+            atomic_json(path,raw)
+            assert 'news_removed_demo' not in store.read()['settings']
             # 轮播秒数的范围校验
             assert setting_value('carousel_seconds','45')==45
         import PIL, qrcode

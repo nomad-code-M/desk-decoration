@@ -56,8 +56,8 @@ def module_page(app,prefix,message=''):
     body='<div class="intro"><div class="eyebrow">MAKE IT YOURS</div><h1>选择中间模块</h1><p class="muted">更换中间区域，天气、待办和日程照常保留。</p></div>'
     body+=form(prefix,app.csrf,config['revision'],'module')+'<div class="modules-grid">'
     for key,title,description,_ in modules.CATALOG:
-        body+='<label class="choice"><input type="radio" name="panel_module" value="'+key+'"'+(' checked' if key==modules.selected(config) else '')+'><span><strong>'+e(title)+'</strong><small>'+e(description)+'</small></span></label>'
-    body+='</div>'+select('module_interval','联网模块自动更新',settings['module_interval'],[(15,'每 15 分钟'),(30,'每 30 分钟'),(60,'每小时')])+'<p class="muted">仅更新选中的模块；金融资讯每小时更新。Codex 由电脑推送，图片不联网。</p><button type="submit">保存模块</button></form>'
+        body+='<label class="choice"><input type="radio" name="panel_module" value="'+key+'"'+(' checked' if key==modules.selected(config) else '')+'><span><strong>'+e(title)+'</strong><small>'+e(description)+'</small></span></label>'  
+    body+='</div>'+select('module_interval','刷新周期',settings['module_interval'],[(15,'每 15 分钟'),(30,'每 30 分钟'),(60,'每 60 分钟')])+'<p class="muted">热点资讯与联网模块都按此周期更新（默认 30 分钟）。Codex 由电脑推送，图片不联网。</p><button type="submit">保存模块</button></form>'
     body+='<section class="card"><div class="row"><h2>当前模块</h2><span class="badge">'+e(panel['title'])+'</span></div><p class="muted">数据时间 · '+dated(panel.get('checked_at'))+'</p>'
     if panel.get('error'): body+='<p class="notice error">'+e(panel['error'])+'</p>'
     if panel['kind']=='usage':

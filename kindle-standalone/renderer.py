@@ -573,9 +573,17 @@ def wrap_lines(text,size,width,bold=False):
         lines.append(line)
     return lines or ['']
 
-def paginate(text,size=22,width=540,per_page=14):
+def paginate(text,size=22,width=540,per_page=14,max_pages=None):
+    # max_pages 给资讯详情页用：长文只切前几页，末页最后一行换成省略提示。不传时行为和原来完全一致，不影响其它调用。
     lines=wrap_lines(text,size,width)
-    return [lines[i:i+per_page] for i in range(0,len(lines),per_page)] or [[]]
+    pages=[lines[i:i+per_page] for i in range(0,len(lines),per_page)] or [[]]
+    if max_pages and len(pages)>max_pages:
+        total=len(pages)
+        pages=pages[:max_pages]
+        # 追加一行会顶到底部按钮区，所以替换掉末页最后一行而不是多加一行
+        pages[-1]=pages[-1][:per_page-1]+['……（后略，全文 %d 页）'%total]
+    return pages
+
 
 def future_events(config,current):
     future=[]
@@ -1014,14 +1022,15 @@ def render_settings(config,state,wifi_status=None,power_available=True,page='con
         hint='设备休眠时暂停联网，唤醒后恢复'
     else:
         row(0,'中间模块',modules.TITLES.get(modules.selected(config),'热点资讯'))
-        row(1,'模块刷新',f"{settings.get('module_interval',30)} 分钟")
+        row(1,'刷新周期',f"{settings.get('module_interval',30)} 分钟")
         # 6 个源合并成「热点资讯」后，设备上不再逐个列源，点进去单独开关
         on_count=sum(1 for key,_ in NEWS_LABELS if settings.get(key,True))
         row(2,'资讯来源',f'{on_count}/{len(NEWS_LABELS)} 开启')
         row(3,'轮播停留',f"{settings.get('carousel_seconds',30)} 秒")
         row(4,'模块图片',photo_name('panel_photo'))
         row(5,'账户与上传','手机管理')
-        hint='热点资讯 30 分钟更新 · 秒数可扫右侧二维码精调'
+        hint=f"热点资讯 {settings.get('module_interval',30)} 分钟更新"
+
     d.text((300,679),hint,font=font(15),fill=80,anchor='mt')
     if not power_available:
         d.text((300,705),'电源键未识别时可轻触屏幕唤醒',font=font(13),fill=100,anchor='mt')
@@ -1332,7 +1341,8 @@ def render(config, state, current=None, news_page=0):
         text(30,438,'可在设置中重新开启',16,fill=80)
     else:
         text(30,400,'资讯正在连接',22,True)
-        text(30,438,'每小时自动更新，联网后显示。',16,fill=80)
+        text(30,438,'按设定周期自动更新，联网后显示。',16,fill=80)
+
     rule(552)
     text(30,560,'日程',22,True)
     future=future_events(config,current)

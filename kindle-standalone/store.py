@@ -114,7 +114,7 @@ class Store:
             if not isinstance(result['todos'],list): raise ValueError('待办文件格式不正确。')
             settings=result.setdefault('settings',{})
             if not isinstance(settings,dict): raise ValueError('设置文件格式不正确。')
-            # 清掉已经废弃的设置项（例如已下线的东方财富开关），避免旧配置里一直留着垃圾值
+            # 清掉已经废弃的设置项（例如已下线的资讯源开关），避免旧配置里一直留着垃圾值
             for stale in [key for key in settings if key not in DEFAULT_SETTINGS]:
                 settings.pop(stale,None)
             for key,default in DEFAULT_SETTINGS.items():

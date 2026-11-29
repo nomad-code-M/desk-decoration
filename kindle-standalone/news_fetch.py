@@ -1,44 +1,107 @@
 import email.utils, html, json, re, ssl, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed # 并发抓文章页正文
 from datetime import datetime, timedelta, timezone
 
 from news_sources import NEWS_SOURCES, BOARD_SOURCES
 
 TZ=timezone(timedelta(hours=8))              # 项目统一用北京时间
-BROWSER_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'  # 伪装成浏览器，避免被站点拒绝
+BROWSER_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'  # 伪装浏览器，避免被站点拒绝
 AI_KW=re.compile(r'\bAI\b|AIGC|AGI\b|人工智能|大模型|OpenAI|DeepSeek|ChatGPT|智能体|算力|英伟达|NVIDIA|机器人|Anthropic|黄仁勋|具身智能|商汤|智谱|月之暗面|Kimi|豆包|通义|文心|Sora|Copilot',re.I)  # AI 主题关键词，单独抓华尔街见闻时按它过滤
 # HTML 源里这些导航词不是新闻，标题完全等于就丢弃
 NAV_WORDS={'首页','登录','注册','搜索','订阅','更多','下一页','上一页','客户端','关于我们','版权声明','RSS订阅','视频直播','财经娱乐'}
 GITHUB_PLACE='spread'     # 榜单摆放：spread 穿插 / bottom 沉底 / top 置顶
-NEWS_INTERVAL=1800        # 抓取周期，30 分钟一轮
+# 原抓取周期由设置 module_interval（15/30/60，默认 30）决定，见 app.news_loop
 
 def _now(now_fn=None):
     # 统一取"当前时间"：外部注入了就用注入的，否则取本机北京时间
     return now_fn() if now_fn else datetime.now(TZ)
 
-
-def fetch_wallstreetcn(root,ai_only=True,limit=20):
+def fetch_wallstreetcn(root,ai_only=True,limit=20,url=None):
     # 华尔街见闻快讯：接口返回 JSON，取标题/正文/链接；ai_only 为真时只要 AI 主题
-    data=json.loads(news_get('https://api-one.wallstcn.com/apiv1/content/lives?channel=global-channel&limit=100',root))
+    url=url or next((src['url'] for src in NEWS_SOURCES if src['key']=='wallstreetcn'),'')
+    if not url: return [] # 配置里没有这个源就不抓，避免拼出空地址
+    data=json.loads(news_get(url,root))
     items=[]
     for raw in (data.get('data') or {}).get('items') or []:
         name=(raw.get('title') or raw.get('content_text') or '').strip()
         link=(raw.get('uri') or '').strip()
         if not name or not link or (ai_only and not AI_KW.search(name)): continue
-        items.append({'name':name,'content':raw.get('content_text') or name,'url':link,'time':raw.get('display_time') or 0,'source':'华尔街见闻'})
+        body=clean_body(raw.get('content_text') or name,'华尔街见闻')   # 兜底：去掉可能带的「华尔街见闻 xx 日讯」
+        items.append({'name':name,'content':body or name,'url':link,'time':raw.get('display_time') or 0,'source':'华尔街见闻'})
         if len(items)>=limit: break
     return items
 
 
-def news_get(url,root,referer=None):
+def news_get(url,root,referer=None,timeout=25):
     # 带浏览器身份请求一个网址并返回文本；证书优先用项目自带的 cacert.pem，缺文件时退回系统证书
     ca_file=root/'assets/cacert.pem'
     context=ssl.create_default_context(cafile=str(ca_file)) if ca_file.exists() else ssl.create_default_context()
     headers={'User-Agent':BROWSER_UA}
     if referer: headers['Referer']=referer
     request=urllib.request.Request(url,headers=headers)
-    with urllib.request.urlopen(request,context=context,timeout=25) as response:
+    with urllib.request.urlopen(request,context=context,timeout=timeout) as response:
         return response.read(2*1024*1024).decode('utf-8','ignore')
 
+# ==================== 正文清洗与补全（所有源共用） ====================
+# 每个源开头的「署名 + 日期 + 消息」格式不同，这里按源写死一条规则，只切这一小段，不动正文；
+# 没登记的源不做前缀处理——宁可留一点噪音，也不误删正文第一句。
+# 凤凰网有两种头部：A「发布方 + 完整日期时间 + 来自某地 + Updated 时间」， B「来源 + 综合报道」。用 | 二选一命中哪个切哪个。
+BODY_PREFIX={
+    'IT之家':   r'^\s*IT之家\s*(?:\d{4}\s*年)?\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*消息\s*[，,：:]?\s*',
+    '华尔街见闻': r'^\s*(?:华尔街见闻|见闻快讯)\s*(?:\d{4}\s*年)?\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*(?:讯|消息)\s*[，,：:]?\s*',
+    '钛媒体':   r'^\s*钛媒体\s*(?:App|APP)?\s*(?:\d{4}\s*年)?\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*(?:消息|讯)\s*[，,：:]?\s*',
+    '凤凰网':   r'^\s*(?:(?:[^\s，。]{2,14}\s+)?(?:\d{4}\s*年)?\d{1,2}\s*月\s*\d{1,2}\s*日\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:来自[^\s，。]{2,8}\s*)?(?:Updated\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*|[^\s，。]{2,10}?(?:综合报道|综合消息|报道|讯)\s+)',
+    '钛媒体': (r'^\s*(?:文\s*[|｜IｌlⅠ丨]\s*(?:(?:首席|资深|特约|实习|本报)?(?:记者|编辑|作者|主笔|通讯员)\s+)?[^，,\s]{1,30}(?:\s*[，,]\s*(?:作者|编辑|来源|编译|校对|责编|审核|监制|排版|制图|视觉|策划|统筹|记者|主笔)\s*[|｜IｌlⅠ丨]\s*[^，,\s]{1,30})*\s+|钛媒体(?:注|讯)[：:]\s*|本文(?:来自|首发于)钛媒体[^。\n]{0,40}[。\n]?\s*)'),
+
+}
+# 正文尾部常见的声明/引流，整段砍掉；$ 保证只在结尾匹配，不碰正文中间
+BODY_TAIL=re.compile(r'(?:责任编辑\s*[：:].*|免责声明\s*[：:].*|广告声明\s*[：:].*|本文(?:来|首)自\s*[：:].*|点击(?:这里|此处|查看原文).*)$',re.S)
+
+def clean_body(text,source=''):
+    # 统一清洗：去脚本/标签、还原实体、切掉开头署名前缀、砍掉尾部声明、压缩空白
+    body=str(text or '')
+    body=re.sub(r'<(script|style)[^>]*>.*?</\1>',' ',body,flags=re.S)  # 先整段去掉脚本和样式
+    body=re.sub(r'<[^>]+>',' ',body)                                   # 再去剩下的标签
+    body=html.unescape(body)                                           # &nbsp; 之类的实体还原
+    body=re.sub(r'\s+',' ',body).strip()                               # 压成单空格单行
+    rule=BODY_PREFIX.get(source)
+    if rule: body=re.sub(rule,'',body,count=1).strip()                 # count=1：只切开头一次
+    return BODY_TAIL.sub('',body).strip()                              # 砍掉结尾的声明
+
+# 文章页正文容器：键是 body 类型，值是「起始标记, 结束标记」
+BODY_CONTAINER={
+    'ifeng':   (r'class="[^"]*index_text_[^"]*"[^>]*>', r'<div[^>]*class="[^"]*(?:index_end|index_copyRight|recommend|related|advert|footer|comment)'),
+    'tmtpost': (r'<article[^>]*>', r'</article>'),
+}
+
+BODY_MAX=20        # 每个源最多补几篇正文，限制总请求量（弱网可调小）
+BODY_WORKERS=6     # 并发线程数；串行抓 38 篇要一分钟以上
+BODY_TIMEOUT=10    # 单篇正文超时（秒），宁少不拖整轮抓取
+
+def fetch_body(url,root,kind,timeout=BODY_TIMEOUT):
+    # 抓一篇文章页，按容器切出正文；切不到返回空串，由上层保留原标题
+    start_re,end_re=BODY_CONTAINER.get(kind,(None,None))
+    if not start_re: return ''
+    text=news_get(url,root,timeout=timeout)
+    found=re.search(start_re,text)
+    if not found: return ''
+    rest=text[found.end():found.end()+30000]     # 从容器开头往后取一大段，够装下长文
+    end=re.search(end_re,rest)
+    return rest[:end.start()] if end else rest
+
+def fill_bodies(items,root,kind,max_items=BODY_MAX):
+    # 并发给条目补正文；某篇失败只跳过它自己，不影响整轮抓取
+    targets=[it for it in items if it.get('url')][:max_items]
+    if not targets: return items
+    with ThreadPoolExecutor(max_workers=BODY_WORKERS) as pool:
+        jobs={pool.submit(fetch_body,it['url'],root,kind):it for it in targets}
+        for job in as_completed(jobs):
+            item=jobs[job]
+            try: raw=job.result()
+            except Exception: raw=''             # 单篇超时/被拦，当作没抓到
+            body=clean_body(raw,item.get('source') or '')
+            if len(body)>len(item.get('content') or ''): item['content']=body   # 只有更长才替换，避免倒退
+    return items
 
 def parse_rss(text,name,limit):
     # 解析 RSS 2.0 和 Atom 两种格式，统一成 {name,content,url,time,source}
@@ -65,7 +128,7 @@ def parse_rss(text,name,limit):
                 try: stamp=int(datetime.fromisoformat(raw_time.replace('Z','+00:00')).timestamp())
                 except (TypeError,ValueError): stamp=0
         body=field('description') or field('summary') or ''
-        content=re.sub(r'\s+',' ',re.sub(r'<[^>]+>',' ',html.unescape(body))).strip()  # 正文里的 HTML 标签去掉
+        content=clean_body(body,name)   # 统一清洗去标签、署名等前缀
         items.append({'name':title,'content':content or title,'url':link,'time':stamp,'source':name})
         if len(items)>=limit: break
     return items
@@ -118,56 +181,49 @@ def parse_html(text,name,item_re,base,limit,time_re=None,now_fn=None):
         if len(items)>=limit: break
     return items
 
+def parse_github(text, name, limit=20, now_fn=None):
+    def plain(s):
+        s = re.sub(r'<!--.*?-->', '', s, flags=re.S)
+        s = re.sub(r'<[^>]+>', ' ', s)
+        return re.sub(r'\s+', ' ', html.unescape(s)).strip()
 
-def parse_github(text,name,limit,now_fn=None):
-    # GitHub 中文榜：按仓库链接把页面切成一段段，每段里取仓库名 + 那一段的中文简介
-    items=[]
-    links=list(re.finditer(r'href="(https://github\.com/[^/"]+/[^/"]+)"',text))
-    for index,match in enumerate(links):
-        end=links[index+1].start() if index+1<len(links) else len(text)  # 本段结尾=下个链接开头，避免简介错位
-        block=text[match.end():end]
-        link=match.group(1).split('?')[0].rstrip('/')
-        parts=link.replace('https://github.com/','').split('/')  # 取 owner/repo 两段当仓库名
-        if len(parts)<2 or not parts[0] or not parts[1]: continue
-        repo=parts[0]+'/'+parts[1]
-        desc=''
-        found=re.search(r'line-clamp-6[^"]*">(.*?)</div>',block,re.S)  # 站点给的中文简介在这个 div 里
+    items = []
+    for block in re.findall(r'<div class="repo-item".*?(?=<div class="repo-item"|</section>)', text, re.S):
+        hit = re.search(r'href="https://github\.com/([^/"?]+)/([^/"?]+)"', block)
+        if not hit:
+            continue
+        owner, repo = hit.group(1), hit.group(2)
+        if owner in ('trending', 'topics', 'features', 'collections'):
+            continue   # 站内导航链接和仓库链接同形状，必须排除
+        desc = ''
+        found = re.search(r'<div[^>]*class="[^"]*\bline-clamp-\d\b[^"]*"[^>]*>(.*?)</div>', block, re.S)
         if found:
-            desc=html.unescape(re.sub(r'<[^>]+>',' ',found.group(1)))
-            desc=re.sub(r'\s+',' ',desc).strip()
-        label=''
-        stamps=re.findall(r'(\d+)\s*(秒|分钟|小时|天|个?月|年)前',block)
-        if stamps:
-            number,unit=stamps[-1]; number=int(number); moment=_now(now_fn)
-            if unit=='秒': moment=moment-timedelta(seconds=number)
-            elif unit=='分钟': moment=moment-timedelta(minutes=number)
-            elif unit=='小时': moment=moment-timedelta(hours=number)
-            elif unit=='天': moment=moment-timedelta(days=number)
-            elif unit in ('月','个月'): moment=moment-timedelta(days=30*number)
-            else: moment=moment-timedelta(days=365*number)
-            # 本年度显示 月/日，跨年显示两位年份
-            if moment.year==_now(now_fn).year: label=f'{moment.month}/{moment.day}'
-            else: label=f'{moment.year%100}年'
-        items.append({'name':repo,'content':desc or repo,'url':link,'time':0,'source':name,'date_label':label})  # 榜单无发布时间，time 给 0
-        if len(items)>=limit: break
+            desc = plain(found.group(1))
+        if not desc:
+            # 少数新上榜仓库站点还没生成中文总结，正文位置放的是英文原文
+            para = re.search(r'<div class="body">.*?<p[^>]*>(.*?)</p>', block, re.S)
+            if para:
+                # 段首的 #分类# 标签在 <a> 里，连标签一起去掉
+                desc = plain(re.sub(r'<a\b[^>]*>.*?</a>', ' ', para.group(1), flags=re.S))
+        label = ''
+        stamp = re.search(r'</svg>\s*<!-- -->([\d,]+)<!-- -->\s*<!-- -->(?:今天|昨天|本周|本月|\d+\s*天前)', block)
+        if stamp:
+            label = '+' + stamp.group(1)
+        items.append({'name': repo,
+                      'content': desc or repo,
+                      'url': 'https://github.com/%s/%s' % (owner, repo),
+                      'time': 0,
+                      'source': name,
+                      'date_label': label})
+        if len(items) >= limit:
+            break
     return items
 
 
 def fetch_source(src,root,now_fn=None):
     # 按配置里的 kind 选一种抓取方式，统一返回同样的字段结构
     kind=src['kind']; name=src['name']; limit=src.get('limit',20)
-    if kind=='wallstreetcn': return fetch_wallstreetcn(root,ai_only=False,limit=limit)
-    if kind=='json_douyin':
-        raw=json.loads(news_get(src['url'],root,referer='https://www.douyin.com/'))
-        stamp=int(time.time()); items=[]
-        for row in (raw.get('data') or {}).get('word_list') or []:
-            title=(row.get('word') or '').strip()
-            if not title: continue
-            items.append({'name':title,'content':title,
-                          'url':'https://www.douyin.com/hot/'+str(row.get('sentence_id') or ''),
-                          'time':int(row.get('event_time') or stamp),'source':name})
-            if len(items)>=limit: break
-        return items
+    if kind=='wallstreetcn': return fetch_wallstreetcn(root,ai_only=False,limit=limit,url=src['url'])   # 地址统一从配置传入，函数不再写死
     if kind=='json_weibo':
         # 微博热搜：跳过广告位；没有发布时间，热度放进 date_label 给界面右列显示
         raw=json.loads(news_get(src['url'],root,referer='https://weibo.com/'))
@@ -189,11 +245,13 @@ def fetch_source(src,root,now_fn=None):
             if len(items)>=limit: break
         return items
     text=news_get(src['url'],root)
-    if kind=='rss': return parse_rss(text,name,limit)
-    if kind=='html': return parse_html(text,name,src['item_re'],src.get('base',''),limit,src.get('time_re'),now_fn)
-    if kind=='github': return parse_github(text,name,limit,now_fn)
-    return []
-
+    if kind=='rss': items=parse_rss(text,name,limit)
+    elif kind=='html': items=parse_html(text,name,src['item_re'],src.get('base',''),limit,src.get('time_re'),now_fn)
+    elif kind=='github': items=parse_github(text,name,limit,now_fn)
+    else: return []
+    # 配了 body 的源没有正文，这里并发去文章页补齐
+    if src.get('body'): items=fill_bodies(items,root,src['body'])
+    return items
 
 def fetch_news(store,root,ai_only=True,now_fn=None,log=None):
     # 把所有开启的源抓一遍，合并去重后按时间倒序返回；ai_only 保留但不再用（热点全量）

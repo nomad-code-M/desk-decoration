@@ -8,9 +8,9 @@ from PIL import Image,ImageOps
 from store import atomic_json
 
 CATALOG=(
-    # 原来「AI 金融资讯 / 综合新闻 / 微博热搜」三项已合并成这一项。
-    # 内部代号仍叫 finance，配置里存的老值 news、weibo 会在 store 里自动迁过来。
-    ('finance','热点资讯','华尔街见闻、抖音、凤凰、GitHub、IT之家、钛媒体多源合并，最新优先。','news'),
+    # 原「AI 金融资讯 / 综合新闻 / 微博热搜」合并一项。
+    # 内部名称未更改，配置里存的值 news、weibo 会在 store 里自动迁过来。
+    ('finance','热点资讯','华尔街见闻、凤凰、GitHub、IT之家、微博、钛媒体多源合并，最新优先。','news'),
     ('usage','AI 用量与余额','DeepSeek 余额与 Codex 用量，在同一块查看。','chart'),
     ('photo','我的图片','上传照片或信息卡，适配墨水屏。','image'),
 )
