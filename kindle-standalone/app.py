@@ -1272,7 +1272,11 @@ class Application:
             self.news_list_page=max(0,min(self.news_list_total-1,self.news_list_page+(-1 if action=='history_prev' else 1)))
             self.redraw.set(); return
         if action=='news_back' and self.mode=='news':
-            self.mode=self.news_return; self.redraw.set(); return
+            target=self.news_return
+            if not target or target=='news': target='dashboard'
+            self.mode=target; self.news_return=target
+            self.news_item=None; self.news_page=0
+            self.redraw.set(); return
         if action in ('editor','todo_editor','event_edit') or (isinstance(action,tuple) and action[0]=='todo_edit'):
             kind='todo' if action=='todo_editor' or isinstance(action,tuple) else 'event'
             entry=None
@@ -1313,6 +1317,7 @@ class Application:
                 self.news_wake.set()
             self.redraw.set()
         elif isinstance(action,tuple) and action[0]=='news':
+            if self.mode=='news': return
             if 0<=action[1]<len(self.shown_news):
                 self.news_return=self.mode
                 self.news_item=self.shown_news[action[1]]

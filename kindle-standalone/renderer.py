@@ -556,10 +556,6 @@ def event_time(value,time_format='24'):
     try: return clock_text(datetime.strptime(str(value),'%H:%M'),time_format)
     except (TypeError,ValueError): return str(value)
 
-
-
-
-
 _MEASURE=ImageDraw.Draw(Image.new('L',(8,8)))
 
 def wrap_lines(text,size,width,bold=False):
