@@ -10,7 +10,7 @@ AI_KW=re.compile(r'\bAI\b|AIGC|AGI\b|人工智能|大模型|OpenAI|DeepSeek|Chat
 # HTML 源里这些导航词不是新闻，标题完全等于就丢弃
 NAV_WORDS={'首页','登录','注册','搜索','订阅','更多','下一页','上一页','客户端','关于我们','版权声明','RSS订阅','视频直播','财经娱乐'}
 GITHUB_PLACE='spread'     # 榜单摆放：spread 穿插 / bottom 沉底 / top 置顶
-# 原抓取周期由设置 module_interval（15/30/60，默认 30）决定，见 app.news_loop
+# 原抓取周期由设置 news_interval（15/30/60，默认 30）决定，见 app.news_loop
 
 def _now(now_fn=None):
     # 统一取"当前时间"：外部注入了就用注入的，否则取本机北京时间

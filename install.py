@@ -7,7 +7,7 @@ SOURCE=ROOT/'kindle-standalone'
 sys.path.insert(0,str(SOURCE))
 from store import initialize_data
 
-FILES=('app.py','renderer.py','native_input.py','pages.py','store.py','updater.py','device_control.py','modules.py','phone.py','news_sources.py','news_content.py','news_fetch.py','news_display.py','start.sh','IndependentDashboard.sh')
+FILES=('app.py','renderer.py','sz_weather.py','pages.py','store.py','updater.py','device_control.py','modules.py','phone.py','news_sources.py','news_content.py','news_fetch.py','news_display.py','start.sh','IndependentDashboard.sh')
 IGNORE=shutil.ignore_patterns('__pycache__','*.pyc','*.pyo')
 
 def check_source():
@@ -21,7 +21,6 @@ def check_source():
         shutil.copytree(SOURCE/'vendor',staged/'vendor',ignore=IGNORE)
         (staged/'assets').mkdir()
         shutil.copy2(SOURCE/'assets/cacert.pem',staged/'assets/cacert.pem')
-        shutil.copytree(SOURCE/'assets/ime',staged/'assets/ime')
         # Fonts are read from SOURCE; no private device data is loaded.
         env=dict(os.environ,KINDLE_PREFLIGHT_ASSETS=str(SOURCE/'assets'))
         result=subprocess.run([sys.executable,'-B',str(staged/'app.py'),'--self-test'],

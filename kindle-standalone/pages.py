@@ -45,7 +45,7 @@ def page(data,prefix,csrf,device=False,edit_id='',delete_id='',message='',new_da
         body+='<div class="card"><div class="muted">'+escape(e['date']+' · '+(e.get('time') or '全天'))+'</div><div class="title">'+escape(e['title'])+'</div>'
         if e.get('note'): body+='<p>'+escape(e['note'])+'</p>'
         body+='<a class="button secondary" href="'+prefix+'/?'+args+'edit='+quote(e['id'])+'">修改</a><a class="button secondary" href="'+prefix+'/?'+args+'delete='+quote(e['id'])+'">删除</a></div>'
-    body+='<h2>天气城市</h2>'+form('city')+'<label for="city">留空自动估算所在城市</label><input id="city" name="city" maxlength="80" value="'+escape(data.get('city',''),quote=True)+'"><button type="submit">保存城市</button></form><p class="muted">自动定位依据网络出口 IP，可能与实际位置有偏差。天气需要联网；已保存的日程不需要。</p>'
+    body+='<h2>天气</h2><p class="muted">看板固定显示深圳市气象局（台）发布的深圳实况与预报，联网自动更新；断网时显示上次缓存，已保存的日程不需要联网。</p>'
     body+='<h2>热榜资讯</h2><p class="muted">按设定周期自动刷新（15/30/60 分钟，默认 30），看板显示前 6 条，历史保留 48 小时，最多 300 条。</p><p><a class="button secondary" href="'+prefix+'/news'+suffix+'">打开资讯列表</a></p>'
     return layout('Kindle 日程管理',body)
 

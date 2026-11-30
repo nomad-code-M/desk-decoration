@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / 'kindle-standalone'
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 DIST = ROOT / 'dist'
 PACKAGE = f'kindle-desk-{VERSION}'
 
@@ -83,8 +83,7 @@ def check_payload(names):
     if missing:
         raise ValueError('install.py 需要的文件没进发行包：' + '、'.join(missing))
     # 许可声明点名的三个许可文件必须随包发出，否则署名义务缺证据。
-    for required in ('kindle-standalone/assets/ime/a.json',
-                     'kindle-standalone/vendor/qrcode/__init__.py',
+    for required in ('kindle-standalone/vendor/qrcode/__init__.py',
                      'kindle-standalone/vendor/qrcode-7.4.2.dist-info/LICENSE',
                      'kindle-standalone/vendor/pypng-0.20220715.0.dist-info/LICENCE',
                      'kindle-standalone/vendor/typing_extensions-4.7.1.dist-info/LICENSE'):

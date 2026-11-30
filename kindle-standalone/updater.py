@@ -2,7 +2,7 @@
 import ast,errno,hashlib,io,json,os,re,shutil,signal,subprocess,sys,time,uuid,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-CORE=('app.py','renderer.py','pages.py','store.py','native_input.py','device_control.py','modules.py','phone.py','news_sources.py','news_content.py','news_fetch.py','news_display.py')
+CORE=('app.py','renderer.py','pages.py','store.py','sz_weather.py','device_control.py','modules.py','phone.py','news_sources.py','news_content.py','news_fetch.py','news_display.py')
 MAX_PACKAGE=4*1024*1024
 MAX_EXPANDED=8*1024*1024
 
@@ -14,7 +14,7 @@ def write_json(path,value):
     os.replace(str(temp),str(path))
 
 def allowed(name):
-    return name in CORE or bool(re.fullmatch(r'assets/ime/(?:[a-z]\.json|LICENSE|AUTHORS|NOTICE\.txt)',name))
+    return name in CORE
 
 def validate(payload):
     if len(payload)>MAX_PACKAGE: raise ValueError('更新包过大。')
@@ -45,7 +45,7 @@ def validate(payload):
 
 def package(root=ROOT):
     root=Path(root)
-    names=list(CORE)+[p.relative_to(root).as_posix() for p in sorted((root/'assets/ime').iterdir()) if p.is_file()]
+    names=list(CORE)
     files={name:(root/name).read_bytes() for name in names}
     build=re.search(r"^BUILD=['\"]([^'\"]+)",files['app.py'].decode('utf-8'),re.M).group(1)
     manifest=dict(format=1,build=build,files={name:hashlib.sha256(data).hexdigest() for name,data in files.items()})

@@ -43,9 +43,11 @@ class RepairTests(unittest.TestCase):
         atomic_json(self.root/'data/news-cache.json',dict(news=[None,12,{},dict(name='有效资讯',time=10**100)],news_at='broken date'))
         atomic_json(self.root/'data/weather-cache.json',dict(weather=['invalid weather']))
         application=app.Application(self.root)
-        with self.assertLogs('kindle',level='ERROR'):
-            frame=application.frame(capture=True)
-        self.assertEqual(frame.size,(600,800))
+        # 非字典的旧版天气缓存会在启动时被直接丢弃，坏资讯项由 merge_news_history 过滤，
+        # 因此首页无需降级重绘也能正常显示本地日程。
+        self.assertIsNone(application.state.get('weather'))
+        frame=application.frame(capture=True)
+        self.assertEqual((frame.size,frame.mode),((600,800),'L'))
         self.assertEqual(application.shown_events[0]['id'],'test-event')
     def test_long_event_cannot_cover_buttons(self):
         short=renderer.render_event_detail(self.event,True)

@@ -75,10 +75,16 @@ class PowerRecovery(unittest.TestCase):
         self.p.feed('goingToScreenSaver 2'); self.p.reconcile()
         self.assertEqual(self.a.mode,'screensaver')
 
-    def test_protected_timer_recovers_when_events_are_missing(self):
-        self.a.pomodoro.start(); self.state='screenSaver'; self.p.reconcile()
-        self.assertEqual(self.a.mode,'pomodoro'); self.assertFalse(self.a.standby.is_set())
-        self.assertEqual(self.state,'active'); self.assertTrue(self.p.protected)
+    def test_no_foreground_protection_after_timer_removal(self):
+        """删除番茄钟/原生表单后，普通界面不会阻止系统休眠。"""
+        self.assertFalse(self.a.protected_mode())
+        self.state='screenSaver'; self.p.reconcile()
+        self.assertEqual(self.a.mode,'screensaver'); self.assertTrue(self.a.standby.is_set())
+        self.assertFalse(self.a.protected_mode())
+        # 无线更新期间仍需阻止休眠
+        self.a.updating=True
+        self.assertTrue(self.a.protected_mode())
+        self.a.updating=False
 
     def test_listener_uses_wildcard_and_terminal_output_not_buffered_pipe(self):
         fakepty=types.SimpleNamespace(openpty=lambda:(111,112))

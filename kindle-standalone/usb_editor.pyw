@@ -40,12 +40,7 @@ class Editor:
         ttk.Button(right,text='保存日程',command=self.save).pack(fill='x',pady=(20,8))
         ttk.Button(right,text='新建一条',command=self.clear).pack(fill='x',pady=4)
         ttk.Button(right,text='删除选中日程',command=self.delete).pack(fill='x',pady=4)
-        cityrow=ttk.Frame(outer); cityrow.pack(fill='x')
-        ttk.Label(cityrow,text='天气城市：').pack(side='left')
-        self.city=tk.StringVar(); ttk.Entry(cityrow,textvariable=self.city,width=22).pack(side='left')
-        ttk.Label(cityrow,text='留空自动按网络位置估算').pack(side='left',padx=8)
-        ttk.Button(cityrow,text='保存城市',command=lambda:self.change('city',{'city':self.city.get()})).pack(side='right')
-        ttk.Label(outer,text='手机、Kindle 和这里共用一份日程。天气和画面更新由 Kindle 自己完成，无须运行电脑程序。',wraplength=830).pack(anchor='w',pady=(17,0))
+        ttk.Label(outer,text='手机、Kindle 和这里共用一份日程。看板固定显示深圳市气象局（台）的深圳天气，画面更新由 Kindle 自己完成，无须运行电脑程序。',wraplength=830).pack(anchor='w',pady=(17,0))
         self.connect()
 
     def candidates(self):
@@ -81,7 +76,7 @@ class Editor:
         self.list.delete(*self.list.get_children())
         for e in sorted(self.data['events'],key=lambda e:(e['date'],e.get('time',''),e['id'])):
             self.list.insert('', 'end',iid=e['id'],values=(e['date'],e.get('time') or '全天',e['title']))
-        self.city.set(self.data.get('city','')); self.clear()
+        self.clear()
 
     def clear(self):
         self.identity=''

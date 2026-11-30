@@ -5,6 +5,7 @@ from bisect import bisect_right
 import math, calendar, os
 from PIL import Image,ImageDraw,ImageFont
 from store import NEWS_LABELS
+import sz_weather
 ROOT=Path(__file__).resolve().parent
 FONT_ASSETS=Path(os.environ.get('KINDLE_PREFLIGHT_ASSETS',str(ROOT/'assets')))
 TZ=timezone(timedelta(hours=8))
@@ -501,18 +502,27 @@ def calendar_labels(day):
             if day.day==int(days[2*index:2*index+2]): term=SOLAR_TERMS[index]
     return lunar_label,tuple(festivals),term
 
-def weather_name(code):
-    if code == 0: return '晴'
-    if code in (1,2): return '多云'
-    if code == 3: return '阴'
-    if code in (45,48): return '雾'
-    if code in (51,53,55,56,57): return '毛毛雨'
-    if code in (61,63,65,66,67,80,81,82): return '雨'
-    if code in (71,73,75,77,85,86): return '雪'
-    if code in (95,96,99): return '雷雨'
-    return '天气待更新'
+def weather_label(state):
+    weather=state.get('weather') or {}
+    today=weather.get('today') or {}
+    label=today.get('condition') or ''
+    if not label and weather.get('forecast'):
+        label=weather['forecast'][0].get('condition') or ''
+    return label or '天气待更新'
 
-@lru_cache(maxsize=32)
+def hw_card(d,box,radius=10,outline=0,width=2,fill=None):
+    if fill is None: d.rounded_rectangle(box,radius=radius,outline=outline,width=width)
+    else: d.rounded_rectangle(box,radius=radius,fill=fill,outline=outline,width=width)
+
+def hw_day_label(value,current):
+    try:
+        day=datetime.strptime(value,'%Y-%m-%d').date()
+    except (TypeError,ValueError):
+        return str(value or '')[:10]
+    if day==current.date(): return '今天'
+    if day==current.date()+timedelta(days=1): return '明天'
+    return '周'+'一二三四五六日'[day.weekday()]+' '+day.strftime('%m/%d')
+
 def font(size,bold=False,numeric=False):
     name='SourceHanSansCN-Bold.otf' if bold else 'SourceHanSansCN-Regular.otf'
     # Older personal installations keep working until fonts are migrated over USB.
@@ -715,27 +725,45 @@ def render_event_detail(event,confirm,current=None,message='',time_format='24'):
         d.text((30,606),'确认日期和内容后，点右下角勾号。',font=font(16),fill=80,anchor='lt')
         _draw_buttons(d,('取消','','确认删除'))
     else:
-        _draw_buttons(d,('返回','修改','删除'))
+        # 新增/修改依赖已删除的离线输入法，设备端只保留查看与删除。
+        _draw_buttons(d,('返回','','删除'))
     return image
 
-def icon(draw, code, x, y, scale=1):
+def icon(draw, label, x, y, scale=1):
+    """华为风格线性天气图标，按中文天气现象分类绘制，不依赖 Unicode 字形。"""
     def box(values): return tuple(round((x if i%2==0 else y)+v*scale) for i,v in enumerate(values))
-    def line(values,w=3): draw.line(box(values), fill=0,width=max(1,round(w*scale)))
-    if code in (0,1,2):
-        draw.ellipse(box((23,18,55,50)),outline=0,width=max(1,round(3*scale)))
+    def line(values,w=3): draw.line(box(values),fill=0,width=max(1,round(w*scale)))
+    kind=label if label in ('sunny','partly','overcast','cloudy','rain','thunder','snow','fog') else 'cloudy'
+    width=max(1,round(3*scale))
+    def sun():
+        draw.ellipse(box((23,18,55,50)),outline=0,width=width)
         for angle in range(0,360,45):
             a=math.radians(angle)
             line((39+23*math.cos(a),34+23*math.sin(a),39+31*math.cos(a),34+31*math.sin(a)))
-    if code != 0:
-        for ellipse in ((19,35,54,67),(37,26,76,67),(59,40,88,67)):
-            draw.ellipse(box(ellipse),fill=255,outline=0,width=max(1,round(3*scale)))
+    def cloud():
+        for values in ((19,35,54,67),(37,26,76,67),(59,40,88,67)):
+            draw.ellipse(box(values),fill=255,outline=0,width=width)
         draw.rectangle(box((25,51,81,65)),fill=255)
         line((25,66,81,66))
-        if code >= 51 and code not in (71,73,75,77,85,86):
-            for dx in (31,52,73): line((dx,76,dx-5,87))
-        if code in (71,73,75,77,85,86):
-            for dx in (31,52,73):
-                line((dx,74,dx,86),2); line((dx-5,80,dx+5,80),2)
+    if kind=='sunny':
+        sun()
+    elif kind=='partly':
+        sun(); cloud()
+    elif kind in ('overcast','cloudy'):
+        cloud()
+    elif kind=='rain':
+        cloud()
+        for dx in (31,52,73): line((dx,76,dx-5,87))
+    elif kind=='thunder':
+        cloud()
+        line((51,70,42,86,52,86,45,99),3)
+    elif kind=='snow':
+        cloud()
+        for dx in (31,52,73):
+            draw.ellipse(box((dx-3,76,dx+3,82)),outline=0,width=max(1,round(2*scale)))
+    elif kind=='fog':
+        for offset in (30,46,62): line((18,offset,88,offset))
+        line((28,76,78,76),2)
 
 def checkbox(d,x,y,size,checked=False):
     d.rectangle((x,y,x+size,y+size),outline=0,width=2)
@@ -756,25 +784,43 @@ def num(value,suffix=''):
     except (ValueError,TypeError,OverflowError): return '--'
 
 def compact_weather(d,state,current):
-    location=state.get('location') or {}
-    d.text((30,153),fit_text(d,location.get('name','等待定位'),23,236,True),font=font(23,True),fill=0,anchor='lt')
-    weather=state.get('weather')
-    if weather:
-        c=weather['current']
-        value=num(c.get('temperature_2m'))
-        d.text((26,196),value,font=font(66,True,True),fill=0,anchor='lt')
-        tw=d.textlength(value,font=font(66,True,True))
-        d.text((32+tw,204),'°',font=font(29),fill=0,anchor='lt')
-        icon(d,c.get('weather_code',-1),183,184,0.85)
-        d.text((185,259),weather_name(c.get('weather_code')),font=font(16),fill=0,anchor='lt')
-        d.text((30,274),'体感 '+num(c.get('apparent_temperature'),'°')+' · 湿度 '+num(c.get('relative_humidity_2m'),'%'),font=font(15),fill=60,anchor='lt')
-        at=parsed_time(state.get('weather_at'))
-        stale=bool(state.get('error')) or not at or (current-at).total_seconds()>1800
-        label='缓存 · 点此看预报' if stale else '点此查看未来天气 ›'
+    """首页第二块：华为风格深圳天气卡（y 140-310）。"""
+    weather=state.get('weather') or {}
+    observed=weather.get('observed') or {}
+    today=weather.get('today') or {}
+    at=parsed_time(state.get('weather_at'))
+    stale=bool(state.get('error')) or not at or (current-at).total_seconds()>1800
+    hw_card(d,(30,140,570,310),radius=10)
+    d.text((48,150),'深圳 · 天气',font=font(20,True),fill=0,anchor='lt')
+    d.text((552,153),'深圳市气象局（台）' if not stale else '缓存 · 深圳市气象局（台）',font=font(12),fill=90,anchor='rt')
+    if not weather or observed.get('temp') is None:
+        d.text((48,205),'天气连接中',font=font(28,True),fill=0,anchor='lt')
+        d.text((48,250),'联网后自动获取深圳实况与十天预报',font=font(16),fill=80,anchor='lt')
+        d.text((48,282),'点此查看天气详情 ›',font=font(15),fill=75,anchor='lt')
+        return
+    label=weather_label(state)
+    value=num(observed.get('temp'),'°')
+    d.text((48,178),value,font=font(64,True,True),fill=0,anchor='lt')
+    tw=d.textlength(value,font=font(64,True,True))
+    icon(d,sz_weather.condition_kind(label),48+tw+14,188,0.72)
+    d.text((48,248),fit_text(d,label,20,240,True),font=font(20,True),fill=0,anchor='lt')
+    humid=num(observed.get('humidity'),'%')
+    wind=(observed.get('wind') or '')+(observed.get('wind_level') or '')
+    d.text((280,190),'湿度 '+humid+' · '+(wind or '风 --'),font=font(15),fill=70,anchor='lt')
+    d.text((280,218),'气压 '+num(observed.get('pressure'))+' hPa · 能见度 '+num(observed.get('visibility'))+' km',font=font(14),fill=70,anchor='lt')
+    d.text((280,246),'今日 '+num(today.get('min') or observed.get('min'),'°')+' ~ '+num(today.get('max') or observed.get('max'),'°'),font=font(18,True),fill=0,anchor='lt')
+    alarms=weather.get('alarm') or []
+    if alarms:
+        alarm=alarms[0]
+        hw_card(d,(48,276,552,302),radius=5,fill=0,outline=0,width=1)
+        d.text((58,282),'预警 · '+fit_text(d,(alarm.get('type') or '')+(alarm.get('color') or ''),16,300),font=font(15,True),fill=255,anchor='lt')
+        # 预警条占满整行，AQI 留给天气详情页，避免与「共 N 条」叠字。
+        d.text((542,282),'共 '+str(len(alarms))+' 条',font=font(13),fill=210,anchor='rt')
     else:
-        d.text((30,215),'天气连接中',font=font(26,True),fill=0,anchor='lt')
-        label='点此查看预报 ›'
-    d.text((30,305),label,font=font(14),fill=75,anchor='lt')
+        d.text((48,280),'点此查看逐时曲线与十天预报 ›',font=font(15),fill=75,anchor='lt')
+        aqi=weather.get('aqi') or {}
+        if aqi.get('level'):
+            d.text((552,280),'空气 '+aqi['level'],font=font(13),fill=75,anchor='rt')
 
 MAIN_PHONE=(310,707,390,762)
 MAIN_SETTINGS=(400,707,480,762)
@@ -816,18 +862,18 @@ def render_todos(config,page=0,message=''):
     items,page,total=page_slice(all_items,page)
     pending=len(todo_items(config,False))
     image,d=section_frame('全部待办',message or f'未完成 {pending} · 已完成 {len(all_items)-pending} · 点方框完成 / 恢复')
-    if not items: d.text((30,155),'暂无待办，点下方加号新增。',font=font(23),fill=0,anchor='lt')
+    if not items: d.text((30,155),'暂无待办，可在手机或电脑端添加。',font=font(23),fill=0,anchor='lt')
     for i,item in enumerate(items):
         y=125+i*85; done=bool(item.get('done'))
         checkbox(d,36,y+8,30,done)
         title=fit_text(d,item['title'],23,480,True)
         d.text((88,y+7),title,font=font(23,True),fill=95 if done else 0,anchor='lt')
         if done: d.line((88,y+21,88+d.textlength(title,font=font(23,True)),y+21),fill=80,width=2)
-        note=item.get('note') or ('已完成 · 点方框恢复' if done else '点内容修改')
+        note=item.get('note') or ('已完成 · 点方框恢复' if done else '在手机或电脑端修改')
         d.text((88,y+43),fit_text(d,note,16,480),font=font(16),fill=95,anchor='lt')
         d.line((30,y+80,570,y+80),fill=205,width=1)
     pager(d,page,total)
-    _draw_buttons(d,('返回','新增',''))
+    _draw_buttons(d,('返回','',''))
     return image
 
 def all_events(config,day=None):
@@ -839,150 +885,158 @@ def render_agenda(config,page=0,day=None,time_format='24'):
     events,page,total=page_slice(all_events(config,day),page)
     title=day.replace('-',' / ') if day else '全部日程'
     image,d=section_frame(title,f'共 {len(all_events(config,day))} 项 · 点条目查看详情')
-    if not events: d.text((30,155),'暂无日程，点下方加号新增。',font=font(23),fill=0,anchor='lt')
+    if not events: d.text((30,155),'暂无日程，可在手机或电脑端添加。',font=font(23),fill=0,anchor='lt')
     for i,event in enumerate(events):
         y=125+i*85
         d.text((30,y),event['date']+'  '+event_time(event.get('time'),time_format),font=font(17,True),fill=65,anchor='lt')
         d.text((30,y+30),fit_text(d,event['title'],23,540,True),font=font(23,True),fill=0,anchor='lt')
         d.line((30,y+80,570,y+80),fill=205,width=1)
     pager(d,page,total)
-    _draw_buttons(d,('返回','新增','日历'))
+    _draw_buttons(d,('返回','','日历'))
     return image
 
 
 
 
 
-POMO_MINUS=(110,581,230,640)
-POMO_PLUS=(370,581,490,640)
-
-def render_pomodoro(timer):
-    state=timer['state']; remaining=timer['remaining']
-    duration=timer.get('duration',2700)
-    minutes=max(0,math.ceil(remaining/60))
-    label={'idle':'设置时长','running':'专注中 · 保持唤醒','paused':'已暂停','done':'专注完成'}[state]
-    image,d=section_frame('番茄钟',label)
-    circle=(110,160,490,540)
-    fraction=max(0,min(1,remaining/max(1,duration)))
-    if state=='idle': d.ellipse(circle,outline=190,width=3)
-    elif fraction>=1: d.ellipse(circle,outline=0,width=18)
-    elif fraction>0:
-        # Pillow angles advance clockwise; erase from noon toward the right.
-        d.arc(circle,-90+360*(1-fraction),270,fill=0,width=18)
-    d.text((300,239),str(minutes),font=font(130,True,True),fill=0,anchor='mt')
-    d.text((300,408),'分钟' if state=='idle' else '分钟剩余' if state!='done' else '休息一下',font=font(27,True),fill=0,anchor='mt')
-    if state=='idle':
-        icon_button(d,POMO_MINUS,'minus',28,disabled=duration<=300)
-        icon_button(d,POMO_PLUS,'plus',28,disabled=duration>=10800)
-        d.text((300,600),'5 分钟',font=font(18),fill=75,anchor='mt')
-    elif state!='done':
-        d.text((300,603),f'本轮 {round(duration/60)} 分钟',font=font(20),fill=75,anchor='mt')
-    toggle='暂停' if state=='running' else '继续' if state=='paused' else '开始' if state=='idle' else ''
-    if state=='running':
-        d.text((300,657),'暂停后可返回看板',font=font(17),fill=85,anchor='mt')
-    _draw_buttons(d,('' if state=='running' else '返回',toggle,'重置' if state!='idle' else ''))
-    return image
 
 def month_days(year,month):
     weeks=calendar.Calendar(firstweekday=0).monthdayscalendar(year,month)
     return weeks+[[0]*7 for _ in range(6-len(weeks))]
 
+def lunar_short(day):
+    lunar_label,festivals,term=calendar_labels(day)
+    if festivals: return festivals[0]
+    if term: return term
+    if not lunar_label: return ''
+    value=lunar_label.replace('农历 ','')
+    if value.startswith('闰'): value=value[1:]
+    if '月' in value: return value.split('月',1)[1]
+    return value
+
 def render_calendar(config,year,month,current=None):
+    """华为风格月历：整月网格 + 农历节气 + 今日强调 + 日程圆点。"""
     current=current or now()
-    image,d=section_frame('日历',f'{year} 年 {month} 月 · 有圆点的日期含日程')
+    try: today_label=lunar_short(current.date())
+    except (ValueError,TypeError): today_label=''
+    subtitle=f'{year} 年 {month} 月 · '+(('今日农历 '+today_label) if today_label else '本地日程')
+    image,d=section_frame('日历',subtitle)
+    d.text((30,112),'华为风格 · 点击日期查看当天日程',font=font(14),fill=85,anchor='lt')
     for i,label in enumerate('一二三四五六日'):
-        d.text((30+(i+0.5)*77,125),label,font=font(20,True),fill=0,anchor='mt')
+        d.text((30+(i+0.5)*77,136),label,font=font(19,True),fill=0,anchor='mt')
     counts={}
     for e in config['events']: counts[e['date']]=counts.get(e['date'],0)+1
     for row,week in enumerate(month_days(year,month)):
         for col,day in enumerate(week):
-            x=30+col*77; y=165+row*76
+            x=30+col*77; y=155+row*76
             d.rectangle((x,y,x+77,y+76),outline=200,width=1)
             if not day: continue
+            moment=date(year,month,day)
             today=(year,month,day)==(current.year,current.month,current.day)
-            if today: d.ellipse((x+18,y+10,x+58,y+50),fill=0)
-            d.text((x+38,y+18),str(day),font=font(23,True,True),fill=255 if today else 0,anchor='mt')
-            if counts.get(f'{year:04d}-{month:02d}-{day:02d}'):
-                d.ellipse((x+35,y+57,x+41,y+63),fill=0)
+            if today: d.ellipse((x+16,y+4,x+60,y+48),fill=0)
+            d.text((x+38,y+12),str(day),font=font(23,True,True),fill=255 if today else 0,anchor='mt')
+            label=lunar_short(moment)
+            d.text((x+38,y+52),fit_text(d,label,12,70),font=font(12),fill=90 if today else 75,anchor='mt')
+            key=f'{year:04d}-{month:02d}-{day:02d}'
+            if counts.get(key): d.ellipse((x+35,y+66,x+41,y+72),fill=0 if not today else 255)
     for x,label in ((30,'上个月'),(214,'本月'),(398,'下个月')):
         icon_button(d,(x,660,x+172,707),BUTTON_ICONS[label])
-    _draw_buttons(d,('返回','新增','全部日程'))
+    _draw_buttons(d,('返回','','全部日程'))
     return image
 
-def weather_rows(state,current=None):
-    current=current or now()
-    weather=state.get('weather')
-    daily=weather.get('daily') if isinstance(weather,dict) else {}
-    if not isinstance(daily,dict) or not isinstance(daily.get('time'),list): return []
-    rows=[]
-    for i,day in enumerate(daily['time']):
-        try: stamp=datetime.strptime(day,'%Y-%m-%d').date()
-        except (TypeError,ValueError): continue
-        if stamp<current.date(): continue
-        row={'date':stamp}
-        for name in ('weather_code','temperature_2m_min','temperature_2m_max','precipitation_probability_max'):
-            values=daily.get(name)
-            row[name]=values[i] if isinstance(values,list) and len(values)>i else None
-        rows.append(row)
-    return rows[:7]
-
 def render_weather(state,current=None,time_format='24'):
+    """华为风格天气详情：实况卡 + 逐时曲线 + 十天预报 + 预警与生活指数。"""
+    import sz_weather
     current=current or now()
-    location=state.get('location')
-    name=str(location.get('name') or '天气') if isinstance(location,dict) else '天气'
+    weather=state.get('weather') or {}
+    observed=weather.get('observed') or {}
+    today=weather.get('today') or {}
     at=parsed_time(state.get('weather_at'))
     stale=bool(state.get('error')) or not at or (current-at).total_seconds()>1800
-    update_text=at.strftime('%m-%d')+' '+clock_text(at,time_format) if at else '等待联网'
-    subtitle=('缓存预报 · ' if stale else '更新于 ')+update_text
+    update=at.strftime('%m-%d')+' '+clock_text(at,time_format) if at else '等待联网'
+    subtitle=('缓存 · ' if stale else '更新于 ')+update+' · 深圳市气象局（台）'
     if state.get('weather_refreshing'): subtitle='正在刷新天气…'
-    image,d=section_frame(fit_text(_MEASURE,name+' · 未来天气',28,540,True),subtitle)
-    weather=state.get('weather')
-    c=weather.get('current',{}) if isinstance(weather,dict) else {}
-    if not isinstance(c,dict): c={}
-    d.text((30,124),'现在 '+num(c.get('temperature_2m'),'°')+' · '+weather_name(c.get('weather_code')),font=font(26,True),fill=0,anchor='lt')
-    d.text((30,166),'体感 '+num(c.get('apparent_temperature'),'°')+'   湿度 '+num(c.get('relative_humidity_2m'),'%')+'   风速 '+num(c.get('wind_speed_10m'),' km/h'),font=font(17),fill=70,anchor='lt')
-    rows=weather_rows(state,current)
-    if not rows: d.text((30,260),'暂无未来预报，联网后点刷新图标。',font=font(22),fill=0,anchor='lt')
-    for i,row in enumerate(rows):
-        y=212+i*64
-        day=row['date']
-        label='今天' if day==current.date() else ('明天' if day==current.date()+timedelta(days=1) else '周'+'一二三四五六日'[day.weekday()])
-        d.text((30,y),label+' '+day.strftime('%m/%d'),font=font(18,True),fill=0,anchor='lt')
-        icon(d,row['weather_code'] if isinstance(row['weather_code'],int) else -1,156,y-10,0.48)
-        d.text((213,y),weather_name(row['weather_code']),font=font(18),fill=0,anchor='lt')
-        d.text((347,y),num(row['temperature_2m_min'])+'～'+num(row['temperature_2m_max'],'°'),font=font(20,True),fill=0,anchor='lt')
-        d.text((570,y+3),'降水 '+num(row['precipitation_probability_max'],'%'),font=font(15),fill=70,anchor='rt')
-        d.line((30,y+50,570,y+50),fill=205,width=1)
-    d.text((30,683),'未来 7 天 · 预报会随更新变化 · Open-Meteo',font=font(15),fill=80,anchor='lt')
+    image,d=section_frame('深圳 · 天气',subtitle)
+    label=weather_label(state)
+    hw_card(d,(30,116,570,246),radius=10)
+    value=num(observed.get('temp'),'°')
+    d.text((48,132),value,font=font(66,True,True),fill=0,anchor='lt')
+    tw=d.textlength(value,font=font(66,True,True))
+    icon(d,sz_weather.condition_kind(label),48+tw+16,142,0.8)
+    d.text((48,210),fit_text(d,label,24,300,True),font=font(24,True),fill=0,anchor='lt')
+    d.text((300,140),'今日 '+num(today.get('min') or observed.get('min'),'°')+' ~ '+num(today.get('max') or observed.get('max'),'°'),font=font(20,True),fill=0,anchor='lt')
+    d.text((300,174),'湿度 '+num(observed.get('humidity'),'%')+' · '+(observed.get('wind') or '')+(observed.get('wind_level') or ''),font=font(15),fill=70,anchor='lt')
+    d.text((300,202),'气压 '+num(observed.get('pressure'))+' hPa · 能见度 '+num(observed.get('visibility'))+' km',font=font(15),fill=70,anchor='lt')
+    d.text((300,226),'实况 '+(observed.get('at') or '--'),font=font(13),fill=90,anchor='lt')
+    hourly=[row for row in (weather.get('hourly') or [])[:12] if row.get('temp') is not None]
+    d.text((30,258),'逐时预报'+((' · '+(weather.get('hourly_area') or '')) if weather.get('hourly_area') else ''),font=font(19,True),fill=0,anchor='lt')
+    if hourly:
+        temps=[row['temp'] for row in hourly]
+        low=min(temps)-1; high=max(temps)+1; span=max(1,high-low)
+        points=[]
+        for i,row in enumerate(hourly):
+            px=44+i*(512/max(1,len(hourly)-1))
+            py=356-(row['temp']-low)/span*70
+            points.append((px,py))
+        d.line((44,290,556,290),fill=215,width=1)
+        d.line((44,356,556,356),fill=215,width=1)
+        if len(points)>1: d.line(points,fill=0,width=3,joint='curve')
+        for i,(px,py) in enumerate(points):
+            d.ellipse((px-3,py-3,px+3,py+3),fill=0)
+            if i%3==0 or i==len(points)-1:
+                d.text((px,364),str(hourly[i].get('time') or '')[:5],font=font(12),fill=75,anchor='mt')
+        d.text((556,268),num(hourly[-1]['temp'],'°'),font=font(15,True),fill=0,anchor='rt')
+    else:
+        d.text((30,310),'暂无逐时预报，联网后自动更新。',font=font(18),fill=80,anchor='lt')
+    d.text((30,392),'未来十天预报',font=font(19,True),fill=0,anchor='lt')
+    rows=[dict(today)]+list(weather.get('forecast') or [])
+    shown=rows[:6]
+    if not shown:
+        d.text((30,430),'暂无预报数据，联网后点刷新。',font=font(18),fill=80,anchor='lt')
+    for i,row in enumerate(shown):
+        y=424+i*38
+        name=hw_day_label(row.get('date') or (today.get('date') if i==0 else ''),current)
+        d.text((30,y),fit_text(d,name,17,110,True),font=font(17,True),fill=0,anchor='lt')
+        icon(d,sz_weather.condition_kind(row.get('condition')),150,y-8,0.34)
+        d.text((190,y),fit_text(d,row.get('condition') or '--',16,190),font=font(16),fill=0,anchor='lt')
+        d.text((570,y),num(row.get('min'),'°')+' ~ '+num(row.get('max'),'°'),font=font(17,True),fill=0,anchor='rt')
+        d.line((30,y+30,570,y+30),fill=215,width=1)
+    alarms=weather.get('alarm') or []
+    if alarms:
+        hw_card(d,(30,652,570,690),radius=6,fill=0,outline=0,width=1)
+        d.text((40,658),'预警 · '+fit_text(d,(alarms[0].get('type') or '')+(alarms[0].get('color') or ''),16,300),font=font(15,True),fill=255,anchor='lt')
+        d.text((560,658),'共 '+str(len(alarms))+' 条',font=font(13),fill=210,anchor='rt')
+    else:
+        aqi=weather.get('aqi') or {}
+        indices=weather.get('indices') or []
+        note='空气 '+(aqi.get('level') or '--')
+        if indices: note+=' · '+(indices[0].get('name') or '')+'指数 '+(indices[0].get('level') or '--')+'级'
+        d.text((30,662),fit_text(d,note,15,540),font=font(15),fill=75,anchor='lt')
+    d.text((30,697),'数据来源：深圳市气象局（台）'+((' · '+(weather.get('trend_at') or '')) if weather.get('trend_at') else ''),font=font(12),fill=90,anchor='lt')
     _draw_buttons(d,('返回','刷新',''))
     return image
 
-SETTINGS_TABS=('content','display','network')
-SETTINGS_ROWS=[(30,180+i*80,570,240+i*80) for i in range(6)]
-SETTINGS_TAB_BOXES=[(30+i*184,116,202+i*184,160) for i in range(3)]
-SETTINGS_STANDBY=(214,728,386,777)
-PHOTO_BOXES=[(30+(i%2)*280,125+(i//2)*255,290+(i%2)*280,365+(i//2)*255) for i in range(4)]
 
+SETTINGS_TABS=('content','device')
+SETTINGS_ROWS=[(30,180+i*80,570,240+i*80) for i in range(6)]
+SETTINGS_TAB_BOXES=[(30+i*280,116,290+i*280,160) for i in range(2)]
+SETTINGS_STANDBY=(214,728,386,777)
 
 def settings_hitboxes(page):
     actions={
-        'content':['module_picker',('setting_cycle','module_interval'),'source_picker','cycle_carousel',('photos','panel'),'pair'],
-        'display':[('setting_cycle','time_format'),('setting_cycle','full_refresh'),('setting_cycle','sleep_display'),('photos','standby'),('setting_cycle','idle_minutes'),('setting','standby_wifi')],
-        'network':['wifi','pair','city_editor',('setting_cycle','weather_interval')],
+        'content':['source_picker',('setting_cycle','news_interval'),'cycle_carousel','weather',('setting_cycle','weather_interval'),'pair'],
+        'device':[('setting_cycle','time_format'),('setting_cycle','full_refresh'),('setting_cycle','idle_minutes'),('setting','standby_wifi'),'wifi','pair'],
     }
     return list(zip(SETTINGS_TAB_BOXES,[('settings_tab',key) for key in SETTINGS_TABS]))+list(zip(SETTINGS_ROWS,actions.get(page,actions['content'])))+[(SETTINGS_STANDBY,'standby'),((398,728,570,777),'pair')]
 
-
-def render_settings(config,state,wifi_status=None,power_available=True,page='content',photos=None):
-    import modules
+def render_settings(config,state,wifi_status=None,power_available=True,page='content'):
     settings=config.get('settings') or {}
     image,d=section_frame('本机设置','轻触项目修改 · 周期选项依次切换')
     action_icon(d,'settings',540,45,30,90)
-    for key,label,box in zip(SETTINGS_TABS,('内容','显示·待机','网络·天气'),SETTINGS_TAB_BOXES):
+    for key,label,box in zip(SETTINGS_TABS,('内容','显示·网络'),SETTINGS_TAB_BOXES):
         active=key==page
         d.rounded_rectangle(box,radius=6,fill=0 if active else 255,outline=0,width=2)
         d.text(((box[0]+box[2])//2,138),label,font=font(19,True),fill=255 if active else 0,anchor='mm')
-
     def row(index,label,value,toggle=None):
         box=SETTINGS_ROWS[index]; middle=(box[1]+box[3])//2
         d.rounded_rectangle(box,radius=6,outline=125,width=2)
@@ -993,71 +1047,30 @@ def render_settings(config,state,wifi_status=None,power_available=True,page='con
         else:
             d.text((500,middle),'开启' if toggle else '关闭',font=font(17),fill=70,anchor='rm')
             checkbox(d,520,middle-14,28,toggle)
-
-    def photo_name(key):
-        return next((item['name'] for item in photos or [] if item['id']==settings.get(key)),'选择图片')
-
-    if page=='display':
+    if page=='device':
+        wifi=wifi_status or {}
         row(0,'时间格式',str(settings.get('time_format','24'))+' 小时')
         row(1,'全刷频率',f"每 {settings.get('full_refresh',10)} 次变化")
-        row(2,'待机画面','全屏图片' if settings.get('sleep_display')=='photo' else '日历与日程')
-        row(3,'待机图片',photo_name('standby_photo'))
-        idle=settings.get('idle_minutes',15)
-        row(4,'自动待机','关闭' if idle==0 else f'{idle} 分钟')
-        row(5,'待机断网','',bool(settings.get('standby_wifi',True)))
-        hint='图片等比铺满 · 番茄钟运行中保持唤醒'
-    elif page=='network':
-        wifi=wifi_status or {}
-        label=wifi.get('ssid') or ('已关闭' if wifi.get('enabled') is False else '未连接' if wifi.get('enabled') else '读取中')
-        row(0,'Wi-Fi',label)
-        row(1,'手机连接','扫码管理')
-        row(2,'天气城市',config.get('city') or (state.get('location') or {}).get('name') or '自动定位')
-        row(3,'天气刷新',f"{settings.get('weather_interval',15)} 分钟")
-        d.text((48,528),'城市留空，使用网络定位。',font=font(18),fill=75,anchor='lt')
-        d.text((48,566),'切换 Wi-Fi 后请重新扫码连接手机。',font=font(18),fill=75,anchor='lt')
+        row(2,'自动待机','关闭' if settings.get('idle_minutes',15)==0 else f"{settings.get('idle_minutes',15)} 分钟")
+        row(3,'待机断网','',bool(settings.get('standby_wifi',True)))
+        row(4,'Wi-Fi',wifi.get('ssid') or ('已关闭' if wifi.get('enabled') is False else '未连接' if wifi.get('enabled') else '读取中'))
+        row(5,'手机连接','扫码管理')
         hint='设备休眠时暂停联网，唤醒后恢复'
     else:
-        row(0,'中间模块',modules.TITLES.get(modules.selected(config),'热点资讯'))
-        row(1,'刷新周期',f"{settings.get('module_interval',30)} 分钟")
-        # 6 个源合并成「热点资讯」后，设备上不再逐个列源，点进去单独开关
         on_count=sum(1 for key,_ in NEWS_LABELS if settings.get(key,True))
-        row(2,'资讯来源',f'{on_count}/{len(NEWS_LABELS)} 开启')
-        row(3,'轮播停留',f"{settings.get('carousel_seconds',30)} 秒")
-        row(4,'模块图片',photo_name('panel_photo'))
-        row(5,'账户与上传','手机管理')
-        hint=f"热点资讯 {settings.get('module_interval',30)} 分钟更新"
-
+        row(0,'资讯来源',f'{on_count}/{len(NEWS_LABELS)} 开启')
+        row(1,'资讯刷新',f"每 {settings.get('news_interval',30)} 分钟")
+        row(2,'轮播停留',f"{settings.get('carousel_seconds',30)} 秒")
+        row(3,'天气详情','深圳 · 华为风格')
+        row(4,'天气刷新',f"每 {settings.get('weather_interval',15)} 分钟")
+        row(5,'手机连接','扫码管理')
+        hint='天气数据来自深圳市气象局（台）'
     d.text((300,679),hint,font=font(15),fill=80,anchor='mt')
     if not power_available:
         d.text((300,705),'电源键未识别时可轻触屏幕唤醒',font=font(13),fill=100,anchor='mt')
     icon_button(d,(30,728,202,777),'back')
     icon_button(d,SETTINGS_STANDBY,'standby')
     icon_button(d,(398,728,570,777),'phone')
-    return image
-
-
-def render_photo_picker(photos,paths,config,target='panel',page=0,total=1,message=''):
-    from PIL import ImageOps
-    image,d=section_frame('选择待机图片' if target=='standby' else '选择模块图片',message or '轻触图片使用 · 手机图标可扫码上传')
-    selected=config['settings'].get('standby_photo' if target=='standby' else 'panel_photo')
-    for item,box in zip(photos,PHOTO_BOXES):
-        x,y,right,bottom=box; active=item['id']==selected
-        d.rounded_rectangle(box,radius=6,outline=0 if active else 140,width=3 if active else 1)
-        try:
-            with Image.open(paths[item['id']]) as source:
-                thumb=ImageOps.contain(source.convert('L'),(240,192))
-            image.paste(thumb,(x+(260-thumb.width)//2,y+8+(192-thumb.height)//2))
-        except (OSError,KeyError):
-            d.text((x+130,y+90),'图片不可用',font=font(18),fill=70,anchor='mm')
-        d.text((x+12,bottom-28),fit_text(d,item['name'],16,200),font=font(16),fill=0,anchor='lt')
-        if active: action_icon(d,'check',right-22,bottom-20,20)
-    if not photos:
-        action_icon(d,'phone',300,280,64)
-        d.text((300,360),'还没有图片',font=font(26,True),fill=0,anchor='mt')
-        d.text((300,414),'点下方手机图标，扫码上传后回来选择',font=font(18),fill=70,anchor='mt')
-    pager(d,page,total)
-    icon_button(d,(30,728,202,777),'back')
-    icon_button(d,(214,728,386,777),'phone')
     return image
 
 WIFI_LIST_BOXES=[(30,200+i*72,570,260+i*72) for i in range(5)]
@@ -1120,12 +1133,13 @@ def render_wifi(status,networks,busy=False,message=''):
     return image
 
 def render_screensaver(config,state,current=None,power_available=True):
+    """华为风格待机大日历：超大日期 + 整月网格 + 今日及以后日程。"""
     current=current or now()
     settings=config.get('settings') or {}
     time_format=settings.get('time_format','24')
     image=Image.new('L',(600,800),255)
     d=ImageDraw.Draw(image)
-    d.text((30,29),f'{current.year}年{current.month}月',font=font(34,True),fill=0,anchor='lt')
+    d.text((30,25),f'{current.year} 年 {current.month} 月',font=font(24,True),fill=0,anchor='lt')
     at=parsed_time(state.get('battery_at'))
     fresh=at is not None and 0<=(current-at).total_seconds()<120
     try: pct=max(0,min(100,int(state['battery']))) if fresh and state.get('battery') is not None else None
@@ -1133,46 +1147,44 @@ def render_screensaver(config,state,current=None,power_available=True):
     charging_at=parsed_time(state.get('charging_at'))
     charging=state.get('charging') is True and charging_at is not None and 0<=(current-charging_at).total_seconds()<120
     label=f'{pct}%' if pct is not None else '--%'
-    d.text((570,30),label,font=font(30,True,True),fill=0,anchor='rt')
-    bx=round(570-d.textlength(label,font=font(30,True,True))-61)
-    d.rounded_rectangle((bx,35,bx+43,57),radius=3,outline=0,width=2)
-    d.rectangle((bx+45,41,bx+48,51),fill=0)
-    if pct:
-        d.rectangle((bx+4,39,bx+4+round(35*pct/100),53),fill=0)
-    caption='充电中' if charging else '请充电' if pct is not None and pct<=15 else '电量' if pct is not None else '暂未读取'
-    if charging: d.polygon([(bx+25,67),(bx+15,79),(bx+22,79),(bx+18,89),(bx+30,75),(bx+23,75)],fill=0)
-    d.text((570,71),caption,font=font(16,True),fill=60,anchor='rt')
+    d.text((570,26),label,font=font(26,True,True),fill=0,anchor='rt')
+    bx=round(570-d.textlength(label,font=font(26,True,True))-58)
+    d.rounded_rectangle((bx,32,bx+40,54),radius=3,outline=0,width=2)
+    d.rectangle((bx+42,38,bx+45,48),fill=0)
+    if pct: d.rectangle((bx+4,36,bx+4+round(32*pct/100),50),fill=0)
+    d.text((570,60),'充电中' if charging else '请充电' if pct is not None and pct<=15 else '电量',font=font(14),fill=70,anchor='rt')
     lunar,festivals,term=calendar_labels(current.date())
-    date_label=f'今天 {current.day}日 · 星期'+ '一二三四五六日'[current.weekday()]
-    if lunar: date_label+=' · '+lunar
-    d.text((30,85),fit_text(d,date_label,16,385),font=font(16),fill=70,anchor='lt')
-    d.line((30,116,570,116),fill=0,width=2)
+    annotation=' · '.join([lunar]+list(festivals)+([term] if term and term not in festivals else []))
+    d.text((30,68),fit_text(d,annotation or '',16,540),font=font(16),fill=75,anchor='lt')
+    d.text((30,100),str(current.day),font=font(96,True,True),fill=0,anchor='lt')
+    d.text((170,110),'星期'+'一二三四五六日'[current.weekday()],font=font(26,True),fill=0,anchor='lt')
+    # 待机画面按「日」重绘（display_stamp），墨水屏不能每分钟全刷；
+    # 这里只放静态提示，避免显示一个入眠后永久冻结的时钟。
+    d.text((170,150),'日程与月历 · 每日更新',font=font(16),fill=90,anchor='lt')
+    d.text((570,150),'本地日程 · 断网可用',font=font(12),fill=90,anchor='rt')
+    d.line((30,196,570,196),fill=0,width=2)
     for col,label in enumerate('一二三四五六日'):
-        d.text((30+(col+0.5)*77,132),label,font=font(18,True),fill=0,anchor='mt')
+        d.text((30+(col+0.5)*77,212),label,font=font(17,True),fill=0,anchor='mt')
     by_day={}
     events=all_events(config)
     for entry in events: by_day.setdefault(entry['date'],[]).append(entry)
     for row,week in enumerate(month_days(current.year,current.month)):
         for col,day in enumerate(week):
-            x=30+col*77; y=163+row*63
-            d.rectangle((x,y,x+77,y+63),outline=185,width=1)
+            x=30+col*77; y=232+row*58
+            d.rectangle((x,y,x+77,y+58),outline=190,width=1)
             if not day: continue
             today=day==current.day
             if today: d.ellipse((x+20,y+1,x+58,y+39),fill=0)
-            d.text((x+39,y+7),str(day),font=font(22,True,True),fill=255 if today else 0,anchor='mt')
+            d.text((x+39,y+6),str(day),font=font(21,True,True),fill=255 if today else 0,anchor='mt')
+            d.text((x+39,y+40),fit_text(d,lunar_short(date(current.year,current.month,day)),11,70),font=font(11),fill=75,anchor='mt')
             entries=by_day.get(f'{current.year:04}-{current.month:02}-{day:02}',[])
-            if entries:
-                if len(entries)>1:
-                    d.text((x+71,y+7),'+'+str(len(entries)-1),font=font(10,True,True),fill=50,anchor='rt')
-                title=' '.join(str(entries[0].get('title','')).split())
-                d.text((x+39,y+42),fit_text(d,title,12,67),font=font(12),fill=0,anchor='mt')
-    d.text((30,559),'今日及以后',font=font(20,True),fill=0,anchor='lt')
+            if entries: d.ellipse((x+69,y+4,x+74,y+9),fill=0 if not today else 255)
+    d.text((30,592),'今日及以后',font=font(20,True),fill=0,anchor='lt')
     upcoming=[entry for entry in events if entry['date']>=current.date().isoformat()]
-    d.text((570,562),str(len(upcoming))+' 项',font=font(15),fill=85,anchor='rt')
-    if not upcoming:
-        d.text((300,650),'暂无安排，享受今天',font=font(24),fill=85,anchor='mm')
+    d.text((570,595),str(len(upcoming))+' 项',font=font(15),fill=85,anchor='rt')
+    if not upcoming: d.text((300,660),'暂无安排，享受今天',font=font(24),fill=85,anchor='mm')
     for i,entry in enumerate(upcoming[:3]):
-        y=598+i*47
+        y=628+i*44
         when=datetime.strptime(entry['date'],'%Y-%m-%d')
         day_label='今天' if when.date()==current.date() else f'{when.month}/{when.day}'
         d.text((30,y),day_label,font=font(18,True),fill=0,anchor='lt')
@@ -1180,43 +1192,16 @@ def render_screensaver(config,state,current=None,power_available=True):
         d.text((105,y+2),clock,font=font(15,True,True),fill=60,anchor='lt')
         title=' '.join(str(entry.get('title','')).split())
         d.text((215,y),fit_text(d,title,19,355,True),font=font(19,True),fill=0,anchor='lt')
-        d.line((30,y+35,570,y+35),fill=210,width=1)
+        d.line((30,y+33,570,y+33),fill=210,width=1)
     d.line((30,748,570,748),fill=0,width=1)
     hint=('电源键唤醒 · 电量为入眠时记录' if state.get('system_sleep') else
           '电源键 / 轻触返回' if power_available else '轻触屏幕返回看板')
-    d.text((30,765),'省电日历',font=font(15),fill=75,anchor='lt')
+    d.text((30,765),'待机日历',font=font(15),fill=75,anchor='lt')
     d.text((570,765),hint,font=font(15),fill=75,anchor='rt')
     return image
 
-def render_module_picker(config):
-    import modules
-    image,d=section_frame('选择模块','仅更换中间区域 · 更多设置请扫码')
-    for index,(key,title,description,_) in enumerate(modules.CATALOG):
-        y=120+index*90
-        active=key==modules.selected(config)
-        if active: d.rounded_rectangle((30,y,570,y+78),radius=6,fill=0)
-        d.text((48,y+13),title,font=font(23,True),fill=255 if active else 0,anchor='lt')
-        d.text((48,y+49),fit_text(d,description,15,500),font=font(15),fill=255 if active else 75,anchor='lt')
-        if active: action_icon(d,'check',542,y+26,23,255)
-    icon_button(d,(30,728,202,777),'back')
-    icon_button(d,(214,728,386,777),'phone')
-    return image
-
-
-
-def render_sleep_photo(path,system=False):
-    from PIL import ImageOps
-    image=Image.new('L',(600,800),255)
-    try:
-        with Image.open(path) as source:
-            photo=ImageOps.fit(ImageOps.exif_transpose(source).convert('L'),(600,800),method=Image.Resampling.LANCZOS if hasattr(Image,'Resampling') else Image.LANCZOS,centering=(.5,.5))
-        image.paste(photo,(0,0))
-    except OSError: pass
-    return image
-
-
-
 def render(config, state, current=None, news_page=0):
+    """首页固定五块：当前时间 / 深圳天气 / 待办 / 资讯 / 日程。"""
     current=current or now()
     settings=config.get('settings') or {}
     time_format=settings.get('time_format','24')
@@ -1228,143 +1213,101 @@ def render(config, state, current=None, news_page=0):
     def rtext(x,y,value,size=22,bold=False,fill=0,numeric=False):
         d.text((x,y),str(value),font=font(size,bold,numeric),fill=fill,anchor='rt')
     def rule(y): d.line((30,y,570,y),fill=0,width=2)
+    # ── ① 当前时间 ──
     batt=state.get('battery'); batt_at=state.get('battery_at')
     try:
         batt_fresh=batt is not None and batt_at and (current-datetime.fromisoformat(batt_at)).total_seconds()<1200
-    except (ValueError,TypeError):
-        batt_fresh=False
+    except (ValueError,TypeError): batt_fresh=False
     if batt_fresh:
         pct=max(0,min(100,int(batt)))
-        charging_at=parsed_time(state.get('charging_at'))
-        charging=state.get('charging') is True and charging_at is not None and 0<=(current-charging_at).total_seconds()<120
-        face=font(16,True)
-        label=('充电中 ' if charging else '')+f'{pct}%'
+        face=font(15,True)
+        label=f'{pct}%'
         tw=d.textlength(label,font=face)
-        d.text((570,25),label,font=face,fill=0,anchor='rt')
-        bx=round(570-tw-10-26); by=28
-        d.rectangle((bx,by,bx+22,by+12),outline=0,width=2)
-        d.rectangle((bx+24,by+3,bx+26,by+9),fill=0)
-        inner=round(18*pct/100)
-        if charging:
-            d.polygon([(bx+13,by+1),(bx+6,by+7),(bx+11,by+7),(bx+8,by+12),(bx+17,by+5),(bx+12,by+5)],fill=0)
-        elif inner>0: d.rectangle((bx+2,by+2,bx+2+inner,by+10),fill=0)
-    text(30,53,f'{current.month}月{current.day}日',42,True)
+        d.text((570,22),label,font=face,fill=0,anchor='rt')
+        bx=round(570-tw-10-24); by=25
+        d.rectangle((bx,by,bx+20,by+11),outline=0,width=2)
+        d.rectangle((bx+22,by+3,bx+24,by+9),fill=0)
+        inner=round(16*pct/100)
+        if inner>0: d.rectangle((bx+2,by+2,bx+2+inner,by+9),fill=0)
+    text(30,34,f'{current.month}月{current.day}日',38,True)
     lunar_label,festivals,term=calendar_labels(current.date())
-    if lunar_label: text(30,105,lunar_label,17,fill=75)
-    labels=list(festivals)+([term] if term and term not in festivals else [])
-    annotation=' · '.join(labels)
-    if annotation:
-        lines=wrap_lines(annotation,16,136)
-        annotation_y=52 if len(lines)==1 else 30
-        for i,line in enumerate(lines[:2]):
-            value=fit_text(d,line,16,136)
-            d.text((303,annotation_y+i*20),value,font=font(16),fill=75,anchor='mt')
-    d.text((303,78),'星期'+'一二三四五六日'[current.weekday()],font=font(25,True),fill=0,anchor='mt')
+    annotation=' · '.join([lunar_label]+list(festivals)+([term] if term and term not in festivals else []))
+    if annotation: text(30,86,fit_text(d,annotation,16,300),16,fill=75)
+    d.text((300,66),'星期'+'一二三四五六日'[current.weekday()],font=font(23,True),fill=0,anchor='mt')
     main_clock=clock_text(current,time_format)
-    clock_size=48 if time_format=='12' else 54
-    while clock_size>46 and d.textlength(main_clock,font=font(clock_size,True,True))>190:
+    clock_size=44 if time_format=='12' else 52
+    while clock_size>40 and d.textlength(main_clock,font=font(clock_size,True,True))>210:
         clock_size-=1
-    rtext(570,61,main_clock,clock_size,True,numeric=True)
-    timer=state.get('pomodoro') or {}
-    timer_state=timer.get('state','idle')
-    timer_hint={'idle':'点时间 · 番茄钟','done':'专注完成 · 点此查看','paused':'番茄钟已暂停'}.get(timer_state)
-    if timer_hint is None: timer_hint=f"专注中 · 剩余 {max(0,math.ceil(timer.get('remaining',0)/60))} 分钟"
-    rtext(570,115,timer_hint,12,fill=75)
+    rtext(570,58,main_clock,clock_size,True,numeric=True)
+    d.text((570,110),'点此查看月历 ›',font=font(13),fill=80,anchor='rt')
     rule(132)
+    # ── ② 深圳天气 ──
     compact_weather(d,state,current)
-    d.line((300,147,300,318),fill=180,width=1)
-    text(316,153,'待办事项',23,True)
-    action_icon(d,'next',558,167,16,75)
+    # ── ③ 待办事项 ──
+    text(30,320,'待办事项',22,True)
     pending=todo_items(config,False)
+    rtext(570,323,f'{len(pending)} 项未完成',14,fill=75)
     if not pending:
-        text(316,215,'暂无待办',23,True)
-        text(316,259,'点标题添加或查看',16,fill=80)
+        text(30,362,'暂无待办',20,True)
+        text(30,392,'可在手机或电脑端添加',15,fill=80)
     for i,item in enumerate(pending[:3]):
-        y=192+i*43
-        checkbox(d,318,y+7,26,False)
-        title=fit_text(d,item['title'],18,208)
-        text(356,y+10,title,18)
-        if i<2: d.line((356,y+41,570,y+41),fill=215,width=1)
-    rule(330)
-    # ── 热点资讯标题行 ──
-    # 所有元素共用同一条垂直中线（row_y），全部用 anchor='lm'（垂直居中）绘制，
-    # 字号统一 13，这样时间/页码/+N 天然落在一条线上，不会再高低不齐：
-    #   标题(左) → 更新时间 → 页码 → +N 内容 → 设置图标 → 刷新图标(右)
-    row_y=357
-    d.text((30,row_y),'热点资讯',font=font(22,True),fill=0,anchor='lm')
+        y=352+i*27
+        checkbox(d,32,y+3,22,False)
+        text(66,y,fit_text(d,item['title'],18,470),18)
+        if i<2: d.line((32,y+25,570,y+25),fill=215,width=1)
+    rule(432)
+    # ── ④ 热点资讯 ──
+    text(30,442,'热点资讯',22,True)
     news_sources=[label for key,label in NEWS_LABELS if settings.get(key,True)]
     news=enabled_news(config,news_items(state.get('news')))
     news_at=parsed_time(state.get('news_at'))
     news_stale=bool(state.get('news_error')) or not news_at or (current-news_at).total_seconds()>7200
-    # 分页：一屏 6 条，轮播时按页往后翻，翻到底再回到第 1 页
     total=max(1,(len(news)+HOME_NEWS_PER_PAGE-1)//HOME_NEWS_PER_PAGE)
     page=news_page%total if news else 0
     shown=news[page*HOME_NEWS_PER_PAGE:(page+1)*HOME_NEWS_PER_PAGE]
-    fresh=int(state.get('news_new') or 0)
-    fresh_at=parsed_time(state.get('news_new_at'))
-    just_now=bool(fresh and fresh_at and 0<=(current-fresh_at).total_seconds()<600)
-    refreshing=bool(state.get('news_refreshing'))
-    # 副标题从 x=136 排起；最右 482~570 是两个图标的固定槽位，文字不会挤到图标
-    sub_x=136; sub_face=font(13)
-    if refreshing:
-        d.text((sub_x,row_y),'正在刷新…',font=sub_face,fill=0,anchor='lm')
+    sub_x=140; sub_face=font(13)
+    if state.get('news_refreshing'):
+        d.text((sub_x,452),'正在刷新…',font=sub_face,fill=0,anchor='lm')
+    elif news_at:
+        head=('缓存 ' if news_stale else '更新 ')+news_at.strftime('%m.%d')+' '+clock_text(news_at,time_format)
+        d.text((sub_x,452),head,font=sub_face,fill=95,anchor='lm')
+        sub_x+=int(d.textlength(head,font=sub_face))+10
+    if total>1:
+        pager_label=f'{page+1}/{total}'
+        d.text((sub_x,452),pager_label,font=sub_face,fill=110,anchor='lm')
+    if news_sources: action_icon(d,'refresh',548,452,22)
+    if not news_sources:
+        text(30,490,'资讯获取已关闭',21,True)
+        text(30,522,'可在设置中重新开启',15,fill=80)
+    elif not news:
+        text(30,490,'资讯正在连接',21,True)
+        text(30,522,'联网后按设定周期自动更新',15,fill=80)
     else:
-        if news_at:
-            # 刚在原地刷新出新内容时只显示时分；平时显示「月.日 时:分」
-            head='更新 '+(clock_text(news_at,time_format) if just_now else news_at.strftime('%m.%d')+' '+clock_text(news_at,time_format))
-            d.text((sub_x,row_y),head,font=sub_face,fill=95,anchor='lm')
-            sub_x+=int(d.textlength(head,font=sub_face))+10
-        if total>1:
-            pager_label=f'{page+1}/{total}'
-            d.text((sub_x,row_y),pager_label,font=sub_face,fill=110,anchor='lm')
-            sub_x+=int(d.textlength(pager_label,font=sub_face))+10
-        if just_now: d.text((sub_x,row_y),f'+{fresh} 内容',font=font(13,True),fill=0,anchor='lm')
-    if news_sources: action_icon(d,'refresh',548,row_y,24)
-    if news:
         for i,item in enumerate(shown):
-            y=384+i*26
-            # 序号跟着整个列表连续编号（第 2 页从 7 开始），不再是每页都从 1 数起
+            y=478+i*24
             number=str(page*HOME_NEWS_PER_PAGE+i+1)
-            d.text((52,y+1),number,font=font(16,True,numeric=True),fill=0 if i<3 else 110,anchor='rt')
-            # 首页统一一行：GitHub 写「这个仓库是干什么的」，其余写标题；
-            # 右列：榜单条目（GitHub/微博热搜）显示自己的标签（日期/热度），新闻显示时间
+            d.text((48,y+1),number,font=font(15,True,numeric=True),fill=0 if i<3 else 110,anchor='rt')
             label=(news_brief(item) or item['name']) if item.get('source')=='GitHub中文' else item['name']
             right=item.get('date_label') or fmt_news_time(item.get('time'),current,time_format)
-            text(58,y,fit_text(d,label,16,430),16)
+            text(58,y,fit_text(d,label,16,420),16)
             rtext(570,y+1,right,13,fill=110,numeric=True)
-    elif not news_sources:
-        text(30,400,'资讯获取已关闭',22,True)
-        text(30,438,'可在设置中重新开启',16,fill=80)
-    else:
-        text(30,400,'资讯正在连接',22,True)
-        text(30,438,'按设定周期自动更新，联网后显示。',16,fill=80)
-
-    rule(552)
-    text(30,560,'日程',22,True)
+    rule(622)
+    # ── ⑤ 日程 ──
+    text(30,628,'日程',22,True)
     future=future_events(config,current)
-    rtext(538,566,f'{len(future)} 项',15,fill=75)
-    action_icon(d,'next',558,574,16,75)
+    rtext(570,631,f'{len(future)} 项',14,fill=75)
     if not future:
-        text(30,611,'暂时没有日程',24,True)
-        text(30,655,'点「日程」查看日历或添加。',18,fill=80)
+        text(30,658,'暂时没有日程',19,True)
+        text(30,684,'点「日程」查看日历',15,fill=80)
     else:
-        for i,event in enumerate(future[:5]):
-            x=30+(i%2)*280; y=596+(i//2)*56
+        for i,event in enumerate(future[:4]):
+            x=30+(i%2)*280; y=652+(i//2)*26
             dlabel=event['date'][5:].replace('-','/')+' '+event_time(event.get('time'),time_format)
-            text(x,y,dlabel,14,True)
-            text(x,y+23,fit_text(d,event['title'],18,258),18)
+            text(x,y,fit_text(d,dlabel+' '+event['title'],15,258),15)
     draw_main_icons(d)
     d.line((30,767,570,767),fill=140,width=1)
     stamp=current.strftime('%m-%d')+' '+clock_text(current,time_format)
     text(30,779,f'画面更新 {stamp}',12,fill=70)
     source_label=f'{len(news_sources)} 个源' if news_sources else '已关闭'
-    rtext(570,779,'天气 / Open-Meteo · 资讯 / '+source_label,12,fill=70)
-    panel=state.get('panel') or {'kind':'finance'}
-    if panel['kind']!='finance':
-        import modules
-        modules.paint_panel(image,panel,current)
-        d.rectangle((250,773,575,799),fill=255)
-        rtext(570,779,'天气 / Open-Meteo · '+panel.get('title',''),12,fill=70)
-    else:
-        action_icon(d,'settings',494,357,24)
+    rtext(570,779,'天气 / 深圳市气象局 · 资讯 / '+source_label,12,fill=70)
     return image

@@ -62,15 +62,18 @@ class CalendarHeaderTests(unittest.TestCase):
             length=sum(29+((bits>>i)&1) for i in range(13 if leap else 12))
             self.assertEqual(start+length,ui.LUNAR_YEARS[index+1][0])
 
-    def test_date_shortcut_and_clock_hit_regions_remain_separate(self):
+    def test_whole_time_region_opens_calendar_and_other_blocks_are_separate(self):
+        """删除番茄钟后，首页顶部整块时间区都打开月历，其它块互不串扰。"""
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp); (root/'data').mkdir()
             atomic_json(root/'data/agenda.json',dict(token='calendar',revision=0,events=[],todos=[]))
             a=app.Application(root)
-            for point in ((100,65),(100,115),(303,40),(303,90)):
-                self.assertEqual(a.tap_action(*point),'calendar_today')
-            self.assertEqual(a.tap_action(480,85),'pomodoro')
+            for point in ((100,65),(100,115),(303,40),(303,90),(480,85),(560,130)):
+                self.assertEqual(a.tap_action(*point),'calendar_today',point)
+            self.assertEqual(a.tap_action(150,210),'weather')
+            self.assertEqual(a.tap_action(430,360),'todos')
             a.handle_action('calendar_today')
             self.assertEqual(a.mode,'calendar')
+            self.assertEqual((a.calendar_year,a.calendar_month),(ui.now().year,ui.now().month))
 
 if __name__=='__main__': unittest.main(verbosity=2)

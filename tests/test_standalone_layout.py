@@ -1,27 +1,33 @@
+"""首页五块布局、华为风格天气/日历、待办与浏览器表单回归。
+
+fixture()/weather() 同时被 scripts/render_demo.py 复用来生成公开示例图。
+天气数据取自 tests/fixtures/sz_weather/ 的官网同源离线样本，不联网。
+"""
 import copy, http.client, json, sys, tempfile, threading, unittest, urllib.parse
 from datetime import timedelta, datetime
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'kindle-standalone'))
-import app, renderer as ui, pages
+import app, renderer as ui, pages, sz_weather
 from store import Store, Conflict, atomic_json
+
+FIXTURES=ROOT/'tests'/'fixtures'/'sz_weather'
+WEATHER_FILES={'observed':'observed.js','forecast':'forecast.js','alarm':'alarm.js',
+               'hourly':'hourly.js','aqi':'aqi.js','indices':'indices.js'}
 
 def fixture():
     today=ui.now().date()
     titles=['整理本周阅读笔记','确认周末出行安排','给绿植浇水','寄出包裹','整理书桌','备份照片','买咖啡豆','归还图书']
-    return dict(token='b'*32,revision=0,city='',events=[
+    return dict(token='b'*32,revision=0,events=[
         dict(id='e'+str(i),date=(today+timedelta(days=i)).isoformat(),time='23:59',title=t,note='测试数据')
         for i,t in enumerate(['项目讨论','阅读分享','产品评审','和朋友吃饭','整理下周计划','家庭聚会','运动训练','月末复盘'])],
         todos=[dict(id='t'+str(i),title=t,note='',done=False,completed_at='') for i,t in enumerate(titles)])
 
 def weather():
-    today=ui.now().date()
-    return dict(location=dict(name='北京',source='网络定位'),weather_at=ui.now().isoformat(),
-        weather=dict(current=dict(temperature_2m=18,apparent_temperature=17,relative_humidity_2m=56,weather_code=2,wind_speed_10m=9),
-        daily=dict(time=[(today+timedelta(days=i)).isoformat() for i in range(7)],weather_code=[2,0,3,61,2,0,1],
-        temperature_2m_min=[11,10,9,8,9,10,11],temperature_2m_max=[19,20,18,16,18,19,20],
-        precipitation_probability_max=[10,0,25,85,20,5,10])))
+    """返回可直接喂给 renderer 的 state：深圳市气象局统一结构。"""
+    payloads={key:(FIXTURES/name).read_text(encoding='utf-8') for key,name in WEATHER_FILES.items()}
+    return dict(weather=sz_weather.build(payloads),weather_at=ui.now().isoformat())
 
 class LayoutTests(unittest.TestCase):
     def setUp(self):
@@ -35,7 +41,7 @@ class LayoutTests(unittest.TestCase):
     def test_completion_archive_refill_and_restart(self):
         self.draw()
         self.assertEqual([e['id'] for e in self.a.shown_todos],['t0','t1','t2'])
-        action=self.a.tap_action(330,216)
+        action=self.a.tap_action(40,360)
         self.a.handle_action(action)
         self.assertTrue(self.a.redraw.is_set())
         self.draw()
@@ -49,7 +55,7 @@ class LayoutTests(unittest.TestCase):
         self.draw()
         self.assertEqual(self.a.shown_todos[0]['id'],'t0')
     def test_stale_checkbox_never_completes_replacement(self):
-        self.draw(); action=self.a.tap_action(330,216)
+        self.draw(); action=self.a.tap_action(40,360)
         self.a.store.change(0,'todo_save',dict(id='t0',title='手机已修改',note=''))
         with self.assertLogs('kindle',level='WARNING'): self.a.handle_action(action)
         config=self.a.store.read()
@@ -57,7 +63,7 @@ class LayoutTests(unittest.TestCase):
         self.assertFalse(any(e['done'] for e in config['todos']))
         self.assertIn('更新',self.a.todo_message)
     def test_double_queued_completion_does_not_mark_next(self):
-        self.draw(); action=self.a.tap_action(330,216)
+        self.draw(); action=self.a.tap_action(40,360)
         self.a.handle_action(action); self.draw()
         with self.assertLogs('kindle',level='WARNING'): self.a.handle_action(action)
         self.assertEqual([e['id'] for e in ui.todo_items(self.a.store.read(),True)],['t0'])
@@ -71,15 +77,19 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(ui.todo_items(self.a.store.read())[-1]['id'],'t6')
         image=ui.render_todos(self.a.store.read(),1)
         self.assertEqual(image.size,(600,800))
-    def test_dashboard_regions_five_events_and_icons(self):
+    def test_dashboard_five_blocks_and_icons(self):
+        """首页固定五块：时间 / 深圳天气 / 待办 / 资讯 / 日程。"""
         self.draw()
-        self.assertEqual(len(self.a.shown_events),5)
-        for point,action in [((150,210),'weather'),((430,165),'todos'),((90,570),'agenda'),((370,735),'pair'),((510,735),'quit')]:
-            self.assertEqual(self.a.tap_action(*point),action)
+        self.assertEqual(len(self.a.shown_events),4)
+        for point,action in [((150,80),'calendar_today'),((150,210),'weather'),
+                             ((430,360),'todos'),((90,570),'news_history'),
+                             ((90,640),'agenda'),((350,735),'pair'),
+                             ((440,735),'settings'),((530,735),'quit')]:
+            self.assertEqual(self.a.tap_action(*point),action,point)
         self.assertIsNone(self.a.tap_action(20,740))
         self.assertNotEqual(self.a.tap_action(100,740),'editor')
         self.a.drawing=True
-        self.assertIsNone(self.a.tap_action(330,216))
+        self.assertIsNone(self.a.tap_action(40,360))
     def test_calendar_leap_year_and_day_selection(self):
         self.draw('calendar'); self.a.calendar_year=2024; self.a.calendar_month=2
         self.draw()
@@ -113,14 +123,19 @@ class LayoutTests(unittest.TestCase):
         value=Store(self.path).change(0,'todo_save',dict(title='新增',note=''))
         self.assertEqual(value['events'],config['events'])
         self.assertEqual(len(value['todos']),1)
-    def test_seven_day_weather_and_bad_cache(self):
-        state=weather(); rows=ui.weather_rows(state)
-        self.assertEqual(len(rows),7)
+    def test_shenzhen_weather_detail_and_bad_cache(self):
+        """华为风格天气详情与首页天气卡对完整/残缺/坏缓存均容错。"""
+        state=weather()
+        self.assertEqual(state['weather']['source'],sz_weather.SOURCE)
         self.assertEqual(ui.render_weather(state).size,(600,800))
-        for bad in ({},dict(weather=[]),dict(weather={'daily':{'time':['bad']}})):
+        self.assertEqual(ui.render(fixture(),state).size,(600,800))
+        for bad in ({},dict(weather=[]),dict(weather={'observed':{'temp':None}}),
+                    dict(weather=state['weather'],weather_at='broken date')):
             self.assertEqual(ui.render_weather(bad).size,(600,800))
-        state['weather']['daily']['temperature_2m_max']=[None]
-        self.assertEqual(ui.render_weather(state).size,(600,800))
+            self.assertEqual(ui.render(fixture(),bad).size,(600,800))
+        partial=dict(weather=sz_weather.build({'observed':sz_weather.extract(
+            (FIXTURES/'observed.js').read_text(encoding='utf-8'),'SZ121_szOssmo')}))
+        self.assertEqual(ui.render_weather(partial).size,(600,800))
     def test_browser_todo_save_complete_restore_and_conflict(self):
         server=app.ThreadingHTTPServer(('127.0.0.1',0),self.a.handler())
         thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()

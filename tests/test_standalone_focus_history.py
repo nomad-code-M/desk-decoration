@@ -68,13 +68,12 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(len(app.Application(self.root).state['news']),2)
 
     def test_history_tap_pagination_detail_and_return(self):
+        """首页资讯区 → 历史列表 → 分页 → 详情 → 返回。"""
         self.a.state['news']=[self.news(i,i/10) for i in range(14)]
         self.a.frame(capture=True)
-        self.assertEqual(self.a.tap_action(130,360),'panel_detail')
-        self.assertEqual(self.a.tap_action(480,360),'module_picker')
-        self.assertEqual(self.a.tap_action(550,360),'panel_refresh')
-        self.a.handle_action(self.a.tap_action(130,360)); self.a.frame(capture=True)
-        self.assertFalse(self.a.news_wake.is_set())
+        self.assertEqual(self.a.tap_action(548,452),'refresh_news')
+        self.assertEqual(self.a.tap_action(200,478+8),('news',0))
+        self.a.handle_action('news_history'); self.a.frame(capture=True)
         self.assertEqual(self.a.news_list_total,3)
         self.a.handle_action(self.a.tap_action(490,690)); self.a.frame(capture=True)
         chosen=self.a.shown_news[0].copy()
@@ -87,60 +86,29 @@ class FeatureTests(unittest.TestCase):
         self.a.frame(capture=True)
         self.assertEqual(self.a.news_list_page,0)
 
-    def test_date_opens_current_month_and_clock_opens_timer_setup(self):
+    def test_time_region_opens_current_month_calendar(self):
+        """首页顶部整块时间区都打开当月月历（番茄钟已删除）。"""
         self.a.calendar_year,self.a.calendar_month=2020,1
-        self.a.handle_action(self.a.tap_action(120,90))
-        self.assertEqual(self.a.mode,'calendar')
-        self.assertEqual((self.a.calendar_year,self.a.calendar_month),(ui.now().year,ui.now().month))
-        self.a.handle_action('dashboard')
-        self.a.handle_action(self.a.tap_action(480,90))
-        self.assertEqual(self.a.mode,'pomodoro')
-        self.assertEqual(self.a.pomodoro.state,'idle')
-        self.assertEqual(self.a.pomodoro.view()['remaining'],2700)
-        self.assertFalse((self.root/'data/pomodoro.json').exists())
+        for point in ((120,90),(480,85),(303,40)):
+            self.a.handle_action('dashboard')
+            self.a.handle_action(self.a.tap_action(*point))
+            self.assertEqual(self.a.mode,'calendar')
+            self.assertEqual((self.a.calendar_year,self.a.calendar_month),(ui.now().year,ui.now().month))
         self.assertEqual(self.a.frame().size,(600,800))
-
-    def test_timer_pause_resume_background_finish_and_restart(self):
-        with patch.object(app.time,'monotonic',return_value=100) as mono, patch.object(app.time,'time',return_value=10000) as wall:
-            timer=app.Pomodoro(self.root/'data/pomodoro.json'); timer.start()
-            mono.return_value=160; wall.return_value=10060
-            timer.toggle(); self.assertEqual(timer.view(),dict(state='paused',remaining=2640,duration=2700))
-            mono.return_value=1000; wall.return_value=10900
-            self.assertEqual(app.Pomodoro(timer.path).view(),dict(state='paused',remaining=2640,duration=2700))
-            timer.toggle()
-            mono.return_value=1060; wall.return_value=10960
-            self.a.pomodoro=timer; self.a.handle_action('dashboard')
-            self.a.handle_action('pomodoro')
-            self.assertEqual(timer.view()['remaining'],2580)
-            resumed=app.Pomodoro(timer.path)
-            self.assertEqual(resumed.view()['remaining'],2580)
-            mono.return_value=3640; wall.return_value=13540
-            self.assertTrue(timer.tick()); self.assertFalse(timer.tick())
-            self.assertEqual(timer.view(),dict(state='done',remaining=0,duration=2700))
-            self.assertEqual(app.Pomodoro(timer.path).state,'done')
-            self.a.handle_action('pomodoro_reset')
-            self.assertEqual(timer.view()['remaining'],2700)
-            self.assertEqual(timer.state,'idle')
-
-    def test_timer_uses_monotonic_time_and_handles_bad_cache(self):
-        path=self.root/'data/pomodoro.json'
-        atomic_json(path,dict(state='running',until='broken'))
-        timer=app.Pomodoro(path); self.assertEqual(timer.state,'idle')
-        with patch.object(app.time,'monotonic',return_value=10) as mono, patch.object(app.time,'time',return_value=1000) as wall:
-            timer.start()
-            mono.return_value=70; wall.return_value=999999
-            self.assertEqual(timer.view()['remaining'],2640)
+        self.assertFalse((self.root/'data/pomodoro.json').exists())
 
     def test_charging_changes_redraw_and_failed_probe_clears_state(self):
         values={'battLevel':(0,'76'),'isCharging':(0,'1')}
         with patch.object(app,'command',side_effect=lambda args,**kwargs:values[args[-1]]):
             self.a.update_battery()
             self.assertTrue(self.a.state['charging']); self.assertTrue(self.a.redraw.is_set())
-            charging=ui.render(self.a.store.read(),self.a.state,current=ui.now()).crop((390,20,580,50)).tobytes()
+            # 待机大日历右上角显示充电状态；充电变化只影响头部。
+            config=self.a.store.read()
+            charging=ui.render_screensaver(config,self.a.state,current=ui.now()).crop((350,0,600,110)).tobytes()
             self.a.redraw.clear(); self.a.update_battery(); self.assertFalse(self.a.redraw.is_set())
             values['isCharging']=(0,'0'); self.a.update_battery()
             self.assertFalse(self.a.state['charging']); self.assertTrue(self.a.redraw.is_set())
-            plain=ui.render(self.a.store.read(),self.a.state,current=ui.now()).crop((390,20,580,50)).tobytes()
+            plain=ui.render_screensaver(config,self.a.state,current=ui.now()).crop((350,0,600,110)).tobytes()
             self.assertTrue(charging!=plain,'Charging indicator must visibly change')
             values['isCharging']=(1,'unknown'); self.a.update_battery()
             self.assertIsNone(self.a.state['charging'])

@@ -34,12 +34,8 @@ DEFAULT_SETTINGS={
     'standby_wifi':True,
     'weather_interval':15,
     'full_refresh':10,
-    'panel_module':'finance',
-    'module_interval':30,
+    'news_interval':30,
     'carousel_seconds':30,
-    'sleep_display':'calendar',
-    'panel_photo':'',
-    'standby_photo':'',
 }
 BOOLEAN_SETTINGS={'standby_wifi'}|set(NEWS_SETTINGS)
 # 需要「按秒自由填写」的数值设置：key -> (最小,最大)
@@ -49,19 +45,11 @@ CHOICE_SETTINGS={
     'idle_minutes':(0,5,15,30,60),
     'weather_interval':(15,30,60),
     'full_refresh':(5,10,20,50),
-    'panel_module':('finance','usage','photo'),
-    'module_interval':(15,30,60),
-    'sleep_display':('calendar','photo'),
+    'news_interval':(15,30,60),
 }
 
 def setting_value(key,value):
-    # 旧的模块代号统一迁到新目录：用量类归 usage，资讯类归 finance（热点资讯）
-    if key=='panel_module' and value in ('codex','deepseek'): value='usage'
-    if key=='panel_module' and value in ('news','weibo'): value='finance'
-    if key in ('panel_photo','standby_photo'):
-        import re
-        if isinstance(value,str) and (not value or re.fullmatch(r'[a-f0-9]{24}',value)): return value
-    elif key in BOOLEAN_SETTINGS:
+    if key in BOOLEAN_SETTINGS:
         if value in (True,'1','true','on'): return True
         if value in (False,'0','false','off'): return False
     elif key in CHOICE_SETTINGS:
@@ -114,7 +102,10 @@ class Store:
             if not isinstance(result['todos'],list): raise ValueError('待办文件格式不正确。')
             settings=result.setdefault('settings',{})
             if not isinstance(settings,dict): raise ValueError('设置文件格式不正确。')
-            # 清掉已经废弃的设置项（例如已下线的资讯源开关），避免旧配置里一直留着垃圾值
+            # 旧版「中间模块刷新周期」沿用为资讯刷新周期，避免升级后刷新变回默认
+            if 'news_interval' not in settings and 'module_interval' in settings:
+                settings['news_interval']=settings['module_interval']
+            # 清掉已经废弃的设置项，避免旧配置里一直留着垃圾值
             for stale in [key for key in settings if key not in DEFAULT_SETTINGS]:
                 settings.pop(stale,None)
             for key,default in DEFAULT_SETTINGS.items():
@@ -158,20 +149,12 @@ class Store:
                     if old.get('done',False)==done: return copy.deepcopy(value)
                     old['done']=done
                     old['completed_at']=datetime.now(timezone(timedelta(hours=8))).isoformat() if done else ''
-            elif action=='city':
-                city=str(data.get('city','')).strip()
-                if len(city)>80: raise ValueError('城市名称太长。')
-                value['city']=city
             elif action=='settings':
                 updates=data.get('settings')
                 if not isinstance(updates,dict) or not updates: raise ValueError('请选择要修改的设置。')
                 for key,item in updates.items():
                     if key not in DEFAULT_SETTINGS: raise ValueError('未知设置项。')
                     value['settings'][key]=setting_value(key,item)
-                if 'city' in data:
-                    city=str(data['city']).strip()
-                    if len(city)>80: raise ValueError('城市名称太长。')
-                    value['city']=city
             elif action=='setting':
                 key=str(data.get('key',''))
                 if key not in DEFAULT_SETTINGS: raise ValueError('未知设置项。')
@@ -195,5 +178,5 @@ def initialize_data(path):
             if not isinstance(value.get('token'),str) or len(value['token'])<32:
                 raise ValueError('已有配置的连接凭据无效，请从备份恢复；不会覆盖原数据。')
             return False
-        atomic_json(path,dict(revision=0,token=secrets.token_hex(24),city='',events=[],todos=[]))
+        atomic_json(path,dict(revision=0,token=secrets.token_hex(24),events=[],todos=[]))
         return True

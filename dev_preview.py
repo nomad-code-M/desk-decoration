@@ -19,10 +19,10 @@ ROOT = Path(__file__).resolve().parent
 APP_DIR = ROOT / 'kindle-standalone'
 sys.path.insert(0, str(APP_DIR))
 
-PROJECT_MODULES = ('renderer', 'store', 'native_input', 'pages', 'phone',
+PROJECT_MODULES = ('renderer', 'store', 'sz_weather', 'pages', 'phone',
                    'modules', 'updater', 'device_control', 'app')
 
-# 可在预览里切换的界面（form 需要输入法状态、pair 需要二维码组件，暂不列入）
+# 可在预览里切换的界面（pair 需要二维码组件，event 需要选中日程，暂不列入）
 SCREENS = [
     ('dashboard', '首页'),
     ('todos', '待办'),
@@ -30,13 +30,10 @@ SCREENS = [
     ('calendar', '月历'),
     ('weather', '天气'),
     ('news_history', '资讯'),
-    ('pomodoro', '番茄钟'),
     ('settings', '设置'),
     ('wifi', '网络'),
     ('screensaver', '待机'),
-    ('module', '自选模块'),
-    ('module_picker', '模块选择'),
-    ('photo_picker', '图片选择'),
+    ('source_picker', '资讯源'),
 ]
 
 # 参与热重载判断的扩展名；data/、backups/、updates/ 是运行时目录，必须排除
@@ -94,8 +91,8 @@ class Previewer:
         samples = [
             ('09:30', '站会：本周看板进度'),
             ('11:00', '和设计师过一版首页布局'),
-            ('14:30', '把天气模块换成两栏'),
-            ('16:00', '整理日程模块的空状态'),
+            ('14:30', '把天气卡换成两栏'),
+            ('16:00', '整理日程区的空状态'),
             ('20:00', '读完两章《设计中的设计》'),
         ]
         config['events'] = [
@@ -106,12 +103,11 @@ class Previewer:
         ]
         config['todos'] = [
             dict(id='todo1', title='调一下日期字重', note='', done=False, completed_at=''),
-            dict(id='todo2', title='番茄钟圆环粗细', note='', done=False, completed_at=''),
+            dict(id='todo2', title='天气曲线粗细', note='', done=False, completed_at=''),
             dict(id='todo3', title='待办方框对不齐', note='', done=True,
                  completed_at=datetime.now().isoformat(timespec='seconds')),
             dict(id='todo4', title='给资讯列表加分页', note='', done=False, completed_at=''),
         ]
-        config['city'] = config.get('city') or '上海'
         if not isinstance(config.get('settings'), dict):
             config['settings'] = {}
 
@@ -131,10 +127,8 @@ class Previewer:
             application.mode = mode
             if mode == 'settings':
                 import renderer as ui
-                tabs = list(ui.SETTINGS_TABS)  # ('content','display','network')
+                tabs = list(ui.SETTINGS_TABS)  # ('content','device')
                 application.settings_page = tabs[max(0, page) % len(tabs)]
-            if mode == 'module':
-                application.module_page = max(0, page)
             started = time.perf_counter()
             image = application.frame()
             self.render_ms = int((time.perf_counter() - started) * 1000)
@@ -180,9 +174,9 @@ var mode='%(mode)s', page=0, maxPage=%(pages)d;
 var shot=document.getElementById('shot'), meta=document.getElementById('meta'), err=document.getElementById('err');
 var pager=document.getElementById('pager'), pnum=document.getElementById('pnum');
 function paintPager(){
-  var on=(mode==='settings'||mode==='module');
+  var on=(mode==='settings');
   pager.style.display=on?'flex':'none';
-  pnum.textContent=(mode==='settings')?((page+1)+' / '+maxPage):(page+1);
+  pnum.textContent=(page+1)+' / '+maxPage;
 }
 document.querySelectorAll('header button[data-mode]').forEach(function(b){
   b.onclick=function(){
@@ -289,7 +283,7 @@ def main():
                         help='只渲染一次并保存为 PNG，例如 --once calendar.png --mode calendar')
     parser.add_argument('--mode', default='dashboard')
     parser.add_argument('--page', type=int, default=0,
-                        help='配合 --once 使用：设置页 0/1/2 = 内容/显示·待机/网络·天气')
+                        help='配合 --once 使用：设置页 0/1 = 内容/设备')
     args = parser.parse_args()
 
     preview = Previewer(demo=args.demo)

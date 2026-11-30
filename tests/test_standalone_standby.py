@@ -1,11 +1,15 @@
-"""Standby calendar, local battery refresh and foreground focus regression tests."""
-import os,queue,shutil,subprocess,sys,tempfile,unittest
-from datetime import datetime,timedelta
+"""华为风格静态待机日历、本地电量刷新与后台 worker 阻塞回归。
+
+番茄时钟相关保活测试已随功能删除；待机画面按「日」重绘，
+墨水屏不会显示一个入眠后冻结的时钟。
+"""
+import os, queue, shutil, subprocess, sys, tempfile, unittest
+from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch,Mock
+from unittest.mock import patch, Mock
 ROOT=Path(__file__).resolve().parents[1]/'kindle-standalone'
 sys.path.insert(0,str(ROOT))
-import app,renderer as ui
+import app, renderer as ui
 from store import atomic_json
 
 class StandbyTests(unittest.TestCase):
@@ -78,36 +82,20 @@ class StandbyTests(unittest.TestCase):
             with patch.object(self.a,update) as fetch:
                 getattr(self.a,worker)(); fetch.assert_not_called(); wake.wait.assert_called_once_with()
 
-    def test_running_timer_stays_foreground_and_prevents_all_standby(self):
-        with patch.object(app.time,'monotonic',return_value=100) as clock:
-            self.a.pomodoro.start(); self.a.last_activity=0
-            clock.return_value=1100
-            self.a.maybe_standby(); self.assertFalse(self.a.standby.is_set())
-            for action in ('standby','power_toggle','dashboard','pair'):
-                self.a.handle_action(action)
-                self.assertEqual(self.a.mode,'pomodoro'); self.assertFalse(self.a.standby.is_set())
-            self.a.handle_action('pomodoro_toggle')
-            self.a.handle_action('dashboard'); self.assertEqual(self.a.mode,'dashboard')
-            self.a.enter_standby(); self.assertTrue(self.a.standby.is_set())
-
-    def test_restored_running_timer_opens_in_foreground(self):
-        self.a.pomodoro.start()
-        restored=app.Application(self.root)
-        self.assertEqual(restored.mode,'pomodoro')
-
-    def test_boot_self_check_preserves_an_active_timer(self):
-        self.a.pomodoro.start()
-        before=(self.root/'data/pomodoro.json').read_bytes()
+    def test_boot_self_check_preserves_device_data(self):
+        """用真实程序清单跑 --self-test，不写私有数据、不依赖已删资源。"""
+        before=(self.root/'data/agenda.json').read_bytes()
         for name in tuple(app.updater.CORE)+('updater.py',):
             shutil.copy2(ROOT/name,self.root/name)
-        shutil.copytree(ROOT/'assets/ime',self.root/'assets/ime')
+        (self.root/'assets').mkdir(exist_ok=True)
         shutil.copy2(ROOT/'assets/cacert.pem',self.root/'assets/cacert.pem')
         shutil.copytree(ROOT/'vendor',self.root/'vendor',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
         result=subprocess.run([sys.executable,'-B',str(self.root/'app.py'),'--self-test'],cwd=self.root,
                               env=dict(os.environ,KINDLE_PREFLIGHT_ASSETS=str(ROOT/'assets')),
                               capture_output=True,timeout=55)
         self.assertEqual(result.returncode,0,result.stdout.decode(errors='replace')+result.stderr.decode(errors='replace'))
-        self.assertEqual((self.root/'data/pomodoro.json').read_bytes(),before)
+        self.assertEqual((self.root/'data/agenda.json').read_bytes(),before)
+        self.assertFalse((self.root/'data/pomodoro.json').exists())
 
     def test_shutdown_wakes_blocked_standby_workers_and_display(self):
         self.a.enter_standby()
@@ -116,23 +104,11 @@ class StandbyTests(unittest.TestCase):
         self.assertTrue(self.a.stop.is_set()); self.assertEqual(self.a.requests.get_nowait(),'quit')
         self.assertTrue(all(event.is_set() for event in (self.a.weather_wake,self.a.news_wake,self.a.network_wake)))
 
-    def test_completion_resets_idle_countdown_before_auto_standby(self):
-        with patch.object(app.time,'monotonic',return_value=100) as clock:
-            self.a.pomodoro.start(); self.a.mode='pomodoro'; self.a.last_activity=0
-            clock.return_value=3000
-            def wait(**kwargs): self.a.stop.set(); raise queue.Empty
-            self.a.requests.get=wait
-            self.a.display_loop()
-            self.assertEqual(self.a.pomodoro.state,'done')
-            self.assertEqual(self.a.mode,'pomodoro'); self.assertFalse(self.a.standby.is_set())
-            self.assertEqual(self.a.last_activity,3000)
-            clock.return_value=3901; self.a.maybe_standby(); self.assertTrue(self.a.standby.is_set())
-
     def test_dense_six_week_month_and_empty_leap_february_render(self):
         config=self.a.store.read()
         config['events']=[dict(id=str(i),date='2026-11-30',time='09:00',title='较长的日程标题需要自动截断'+str(i),note='') for i in range(5)]
         for current in (datetime(2026,11,30,tzinfo=ui.TZ),datetime(2028,2,29,tzinfo=ui.TZ)):
             image=ui.render_screensaver(config,self.power(),current)
-            self.assertEqual(image.size,(600,800)); self.assertEqual(image.mode,'L')
+            self.assertEqual((image.size,image.mode),((600,800),'L'))
 
 if __name__=='__main__': unittest.main()

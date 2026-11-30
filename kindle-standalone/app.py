@@ -14,16 +14,16 @@ from news_fetch import BROWSER_UA, AI_KW, NAV_WORDS, GITHUB_PLACE
 
 import pages
 import renderer as ui
-import native_input
 import updater
 import modules
 import phone
+import sz_weather
 from device_control import WiFiManager, PowerKeyListener, KindlePower, FrameworkBridge, DeviceControlError
 
 sys.path.insert(0,str(ROOT/'vendor'))
 LOG=logging.getLogger('kindle')
 PORT=8766
-BUILD='1.0.0'   # 版本号只升不降：手机端能看到设备当前跑的是哪一版
+BUILD='1.1.0'   # 版本号只升不降：手机端能看到设备当前跑的是哪一版
 STANDBY_BATTERY_SECONDS=30
 DETAIL_MAX_PAGES=3   # 资讯详情页最多几页
 
@@ -248,11 +248,11 @@ class Device:
                     if point is not None:
                         x,y=point
                         mode=self.app.mode
-                        if mode=='editor': continue
                         self.app.note_activity()
                         px=round((x-xmin)*599/max(1,xmax-xmin))
                         py=round((y-ymin)*799/max(1,ymax-ymin))
-                        if time.monotonic()-last<(0.12 if mode=='form' else 0.9): continue
+                        # 原生输入表单已删除，统一按墨水屏节奏节流触摸。
+                        if time.monotonic()-last<0.9: continue
                         last=time.monotonic()
                         action=self.app.tap_action(px,py)
                         if action is None: continue
@@ -260,80 +260,12 @@ class Device:
                         self.app.requests.put(action)
         finally: os.close(fd)
 
-class Pomodoro:
-    DURATION=45*60
-    MIN_DURATION=5*60
-    MAX_DURATION=180*60
-    STEP=5*60
-
-    def __init__(self,path):
-        self.path=Path(path)
-        self.state='idle'; self.duration=self.DURATION; self.remaining=self.duration; self.deadline=0
-        try:
-            value=json.loads(self.path.read_text(encoding='utf-8'))
-            duration=int(value.get('duration',self.DURATION))
-            if not self.MIN_DURATION<=duration<=self.MAX_DURATION or duration%self.STEP:
-                raise ValueError('Invalid duration')
-            self.duration=duration; self.remaining=duration
-            state=value.get('state')
-            if state=='running':
-                left=float(value['until'])-time.time()
-                if not math.isfinite(left): raise ValueError('Invalid timer')
-                self.remaining=max(0,min(self.duration,left))
-                self.state='running' if self.remaining else 'done'
-                self.deadline=time.monotonic()+self.remaining
-            elif state in ('paused','done'):
-                left=float(value.get('remaining',0))
-                if not math.isfinite(left): raise ValueError('Invalid timer')
-                self.remaining=0 if state=='done' else max(0,min(self.duration,left))
-                self.state=state if self.remaining or state=='done' else 'done'
-        except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError): pass
-
-    def view(self):
-        left=max(0,self.deadline-time.monotonic()) if self.state=='running' else self.remaining
-        return dict(state='done' if self.state=='running' and left<=0 else self.state,remaining=left,duration=self.duration)
-
-    def save(self):
-        view=self.view()
-        try: atomic_json(self.path,dict(view,until=time.time()+view['remaining'] if view['state']=='running' else None))
-        except OSError: LOG.warning('Timer persistence unavailable; continuing in memory',exc_info=True)
-
-    def start(self):
-        self.state='running'; self.remaining=self.duration
-        self.deadline=time.monotonic()+self.remaining
-        self.save()
-
-    def adjust(self,steps):
-        if self.state!='idle': return
-        self.duration=max(self.MIN_DURATION,min(self.MAX_DURATION,self.duration+steps*self.STEP))
-        self.remaining=self.duration; self.save()
-
-    def reset(self):
-        self.state='idle'; self.remaining=self.duration; self.deadline=0; self.save()
-
-    def toggle(self):
-        if self.state=='running':
-            self.remaining=self.view()['remaining']; self.state='paused' if self.remaining else 'done'
-        elif self.state=='paused':
-            self.deadline=time.monotonic()+self.remaining; self.state='running'
-        elif self.state=='idle': self.start(); return
-        self.save()
-
-    def tick(self):
-        if self.state=='running' and self.view()['remaining']<=0:
-            self.state='done'; self.remaining=0; self.save(); return True
-        return False
-
-
 class Application:
     def __init__(self,root=ROOT,native=False):
         self.root=Path(root)
         self.data=self.root/'data'
         self.store=Store(self.data/'agenda.json')
         self.modules=modules.ModuleManager(self.root)
-        self.module_wake=threading.Event()
-        self.module_page=0
-        self.module_pages=1
         self.system_sleeping=False
         self.system_suspend_pending=False
         self.config=self.store.read()
@@ -378,13 +310,7 @@ class Application:
         self.event_revision=0
         self.event_message=''
         self.shown_news=[]
-        self.module_return='dashboard'
         self.settings_page='content'
-        self.photo_target='panel'
-        self.photo_page=0
-        self.photo_pages=1
-        self.shown_photos=[]
-        self.photo_message=''
         self.shown_events=[]
         self.shown_revision=0
         self.shown_todos=[]
@@ -396,22 +322,20 @@ class Application:
         self.todo_message=''
         self.event_return='dashboard'
         self.drawing=False
-        self.form=None
-        self.form_return='dashboard'
         self.updating=False
         self.restart_update=False
         self.update_nonce=''
         self.update_until=0
         self.address=None
-        self.pomodoro=Pomodoro(self.data/'pomodoro.json')
-        if self.pomodoro.view()['state']=='running': self.mode='pomodoro'
         self.news_cache_dirty=False
         cache=self.data/'weather-cache.json'
         try: self.state=json.loads(cache.read_text(encoding='utf-8')) if cache.exists() else {}
         except (ValueError,OSError): self.state={}
         if not isinstance(self.state,dict): self.state={}
         self.state.setdefault('error','')
-        self.state.setdefault('requested_city',self.config.get('city',''))
+        weather=self.state.get('weather')
+        if weather is not None and (not isinstance(weather,dict) or weather.get('source')!=sz_weather.SOURCE):
+            self.state.pop('weather',None); self.state.pop('weather_at',None)
         news_cache=self.data/'news-cache.json'
         try:
             if news_cache.exists():
@@ -440,7 +364,6 @@ class Application:
         self.stop.set()
         self.requests.put('quit')
         self.weather_wake.set(); self.news_wake.set(); self.network_wake.set()
-        self.module_wake.set()
 
     def change_setting(self,key,value):
         current=self.store.read()
@@ -458,56 +381,28 @@ class Application:
     def fetch_json(self,url):
         return json.loads(self.fetch_text(url))
 
-    def city(self,name):
-        query=urllib.parse.urlencode(dict(name=name,count=1,language='zh',format='json'))
-        values=self.fetch_json('https://geocoding-api.open-meteo.com/v1/search?'+query).get('results',[])
-        if not values: raise ValueError('未找到城市，可试用拼音或英文名。')
-        return values[0]
-
     def update_weather(self,relocate=False):
-        config=self.store.read()
-        city=config.get('city','')
+        weather=sz_weather.fetch(lambda url:self.fetch_text(url,ua='Mozilla/5.0'))
         with self.lock:
-            location=copy.deepcopy(self.state.get('location'))
-            old_city=self.state.get('requested_city')
-        if not location or old_city!=city or (not city and relocate):
-            if city:
-                location=self.city(city)
-                location['source']='手动城市'
-            else:
-                result=self.fetch_json('https://ipwho.is/')
-                if not result.get('success'): raise ValueError('网络定位暂不可用。')
-                name=result.get('city') or result.get('region') or '未知城市'
-                try:
-                    translated=self.city(name)
-                    if abs(translated['latitude']-result['latitude'])<0.5 and abs(translated['longitude']-result['longitude'])<0.5: name=translated['name']
-                except Exception: pass
-                location=dict(name=name,latitude=result['latitude'],longitude=result['longitude'],source='网络定位')
-        params=dict(latitude=location['latitude'],longitude=location['longitude'],current='temperature_2m,apparent_temperature,weather_code,relative_humidity_2m,wind_speed_10m',daily='weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',timezone='Asia/Shanghai',forecast_days=7)
-        weather=self.fetch_json('https://api.open-meteo.com/v1/forecast?'+urllib.parse.urlencode(params))
-        if 'current' not in weather or 'daily' not in weather: raise ValueError('天气数据不完整。')
-        if self.store.read().get('city','')!=city: return
-        with self.lock:
-            self.state.update(weather=weather,weather_at=now().isoformat(),location=location,error='',requested_city=city)
-            atomic_json(self.data/'weather-cache.json',{key:self.state.get(key) for key in ('weather','weather_at','location','error','requested_city')})
-        LOG.info('WEATHER_OK direct_from_kindle=%s',int(bool(self.device)))
+            self.state.update(weather=weather,weather_at=now().isoformat(),error='')
+            atomic_json(self.data/'weather-cache.json',
+                        {key:self.state.get(key) for key in ('weather','weather_at','error')})
+        LOG.info('WEATHER_OK source=%s',sz_weather.SOURCE)
         self.redraw.set()
 
     def weather_loop(self):
-        count=0
         while not self.stop.is_set():
             if self.standby.is_set():
                 self.weather_wake.wait(); self.weather_wake.clear(); continue
             interval=self.preferences().get('weather_interval',15)
-            try: self.update_weather(relocate=(count%max(1,1440//interval)==0))
+            try: self.update_weather()
             except Exception as error:
                 with self.lock: self.state['error']=type(error).__name__
-                LOG.warning('Weather update unavailable: %s',type(error).__name__)
+                LOG.warning('深圳天气更新不可用: %s',type(error).__name__)
             finally:
                 with self.lock: self.state['weather_refreshing']=False
                 if not self.standby.is_set(): self.redraw.set()
-            count+=1
-            self.weather_wake.wait(interval*60)
+            self.weather_wake.wait(max(1,interval)*60)
             self.weather_wake.clear()
 
     def update_battery(self):
@@ -601,7 +496,7 @@ class Application:
 
     def news_loop(self):
         while not self.stop.is_set():
-            if self.standby.is_set() or modules.selected(self.store.read())!='finance':
+            if self.standby.is_set():
                 self.news_wake.wait(); self.news_wake.clear(); continue
             try: self.update_news()
             except Exception as error:
@@ -610,34 +505,11 @@ class Application:
             finally:
                 with self.lock: self.state['news_refreshing']=False
                 if not self.standby.is_set(): self.redraw.set()
-            # 资讯刷新周期跟随设置「刷新周期」：15/30/60 分钟，默认 30
-            # 写法与 module_loop 第 625 行一致；配置读取失败不能让线程退出，退回默认 30
-            try: interval=int(self.store.read().get('settings',{}).get('module_interval',30))
+            try: interval=int(self.store.read().get('settings',{}).get('news_interval',30))
             except Exception: interval=30
             self.news_wake.wait(max(1,interval)*60)
             self.news_wake.clear()
 
-    def module_loop(self):
-        while not self.stop.is_set():
-            config=self.store.read(); kind=modules.selected(config)
-            if self.standby.is_set() or kind not in ('news','weibo','usage'):
-                self.module_wake.wait(); self.module_wake.clear(); continue
-            if kind!='usage' or self.modules.credentials().get('deepseek_key'):
-                self.modules.refresh('deepseek' if kind=='usage' else kind,self)
-            if not self.standby.is_set(): self.redraw.set()
-            self.module_wake.wait(config['settings'].get('module_interval',30)*60)
-            self.module_wake.clear()
-
-    def panel_view(self,config=None):
-        config=config or self.store.read()
-        panel=self.modules.view(config)
-        if panel['kind']=='finance':
-            checked=ui.parsed_time(self.state.get('news_at'))
-            panel.update(checked_at=checked.timestamp() if checked else None,error=self.state.get('news_error',''))
-        if panel['kind']=='photo' and panel.get('photo'):
-            try: panel['photo_path']=str(self.modules.photo_path(panel['photo']))
-            except ValueError: pass
-        return panel
 
     def open_weibo_detail(self,item,force=False):
         item=copy.deepcopy(item)
@@ -673,7 +545,8 @@ class Application:
             if not self.stop.is_set(): self.requests.put(('weibo_detail_result',generation,item))
 
     def protected_mode(self):
-        return self.updating or self.mode in ('form','editor') or self.pomodoro.view()['state']=='running'
+        # 原生输入编辑器与番茄钟已删除，仅无线更新期间需要阻止系统休眠。
+        return self.updating
 
     def maintain_power(self):
         if self.power and not self.stop.is_set(): self.power.maintain(self.protected_mode())
@@ -711,12 +584,10 @@ class Application:
     def settings_changed(self,old,new):
         self.config=new; self.note_activity()
         before=old.get('settings',{}); after=new['settings']
-        if old.get('city')!=new.get('city') or before.get('weather_interval')!=after['weather_interval']: self.weather_wake.set()
-        # 开关来源、换中间模块、改刷新周期，都立刻唤醒资讯与模块线程重抓一次，不用等下一轮
-        if any(before.get(k)!=after.get(k) for k in ('panel_module','module_interval')+ui.NEWS_KEYS):
-            self.news_wake.set(); self.module_wake.set()
+        if before.get('weather_interval')!=after.get('weather_interval'): self.weather_wake.set()
+        if any(before.get(k)!=after.get(k) for k in ('news_interval',)+ui.NEWS_KEYS): self.news_wake.set()
         if before.get('carousel_seconds')!=after.get('carousel_seconds'): self.news_carousel_at=time.monotonic()
-        if self.mode in ('module','news_history','news','module_picker'): self.requests.put('dashboard')
+        if self.mode in ('news_history','news'): self.requests.put('dashboard')
         self.redraw.set()
         if self.standby.is_set(): self.requests.put('standby_refresh')
 
@@ -725,8 +596,6 @@ class Application:
         self.config=config
         with self.lock: state=copy.deepcopy(self.state)
         state['news']=ui.enabled_news(config,ui.merge_news_history(state.get('news')))
-        state['pomodoro']=self.pomodoro.view()
-        state['panel']=self.panel_view(config)
         return config,state
 
     def connection(self):
@@ -840,18 +709,12 @@ class Application:
 
     def enter_standby(self,system=False):
         if self.mode=='screensaver' or self.updating: return
-        if self.pomodoro.view()['state']=='running':
-            self.mode='pomodoro'; self.redraw.set(); return
-        if self.mode=='form' and self.form:
-            self.form.message='请先保存或取消，再进入待机。'
-            self.redraw.set(); return
         self.note_activity()
         if self.device: self.update_battery()
         self.mode='screensaver'; self.standby_moment=now(); self.standby.set()
         self.system_sleeping=system
         self.system_suspend_pending=not system and bool(self.power and self.power.backend=='powerd')
         self.weather_wake.set(); self.news_wake.set(); self.network_wake.set()
-        self.module_wake.set()
         if self.device: self.device.force_full=True
         if self.device: self.device.prepare_standby_refresh()
         if self.wifi and self.preferences().get('standby_wifi',True) and not self.wifi_busy:
@@ -880,7 +743,6 @@ class Application:
         self.record_power('wake_system' if system else 'wake_touch')
         self.restore_standby_wifi()
         self.weather_wake.set(); self.news_wake.set(); self.network_wake.set()
-        self.module_wake.set()
         if self.device: self.update_battery()
 
     def toggle_standby(self):
@@ -888,78 +750,42 @@ class Application:
         else: self.enter_standby()
 
     def maybe_standby(self):
-        if self.mode in ('screensaver','editor','form') or self.updating: return
-        if self.pomodoro.view()['state']=='running': return
+        if self.mode in ('screensaver','editor') or self.updating: return
         minutes=self.preferences().get('idle_minutes',15)
         if minutes and time.monotonic()-self.last_activity>=minutes*60:
             self.enter_standby()
 
     def tap_action(self,x,y):
-        if self.drawing or self.updating or self.mode=='editor': return None
+        if self.drawing or self.updating: return None
         mode=self.mode
         if mode=='screensaver': return 'power_toggle'
-        if mode=='form':
-            action=native_input.tap(self.form,x,y)
-            return ('form',action) if action else None
         if mode=='dashboard':
-            if 30<=x<368 and 25<=y<130: return 'calendar_today'
-            if 368<=x<570 and 55<=y<130: return 'pomodoro'
+            # ① 当前时间 → 月历；② 天气 → 天气详情；③ 待办；④ 资讯；⑤ 日程
+            if 30<=x<570 and 20<=y<132: return 'calendar_today'
             if ui.inside(x,y,ui.MAIN_PHONE): return 'pair'
             if ui.inside(x,y,ui.MAIN_SETTINGS): return 'settings'
             if ui.inside(x,y,ui.MAIN_EXIT): return 'quit'
-            if 30<=x<290 and 142<=y<330: return 'weather'
-            if 310<=x<570 and 142<=y<188: return 'todos'
-            if 310<=x<570 and 192<=y<321:
-                index=(y-192)//43
-                if index<len(self.shown_todos):
+            if 30<=x<570 and 140<=y<310: return 'weather'
+            if 30<=x<570 and 320<=y<430:
+                index=(y-352)//27
+                if 0<=index<3 and index<len(self.shown_todos) and x<60:
                     item=self.shown_todos[index]
-                    if x<353: return ('todo_state',item['id'],'1',self.shown_revision)
-                    return 'todos'
-            if 30<=x<445 and 340<=y<380: return 'panel_detail'
-            if 445<=x<515 and 340<=y<380: return 'module_picker'
-            if 515<=x<580 and 340<=y<380: return 'panel_refresh'
-            if 30<=x<570 and 384<=y<540:
-                kind=modules.selected(self.config)
-                if kind=='finance': return ('news',(y-384)//26)
-                if kind in ('news','weibo'):
-                    if y>=519: return 'panel_detail'
-                    if kind=='weibo' and 290<=x<312: return None
-                    index=(y-384)//27+(5 if kind=='weibo' and x>=312 else 0)
-                    return ('news',index) if index<len(self.shown_news) else None
-                return 'panel_detail'
-            if 30<=x<570 and 554<=y<590: return 'agenda'
-            if 30<=x<570 and 592<=y<764 and not (290<=x<310):
-                i=(y-592)//56*2+(0 if x<300 else 1)
-                if i<5 and i<len(self.shown_events): return ('event',i)
-        elif mode=='module_picker':
-            if 30<=x<570 and 120<=y<660:
-                index=(y-120)//90
-                if index<len(modules.CATALOG): return ('select_module',modules.CATALOG[index][0])
-            if 30<=x<202 and 728<=y<777: return self.module_return
-            if 214<=x<386 and 728<=y<777: return 'pair'
+                    return ('todo_state',item['id'],'1',self.shown_revision)
+                return 'todos'
+            if 30<=x<570 and 438<=y<622:
+                if 520<=x<575 and 438<=y<470: return 'refresh_news'
+                index=(y-478)//24
+                if 0<=index<6 and index<len(self.shown_news): return ('news',index)
+                return 'news_history'
+            if 30<=x<570 and 628<=y<705:
+                i=(y-652)//26*2+(0 if x<300 else 1)
+                if 0<=i<4 and i<len(self.shown_events): return ('event',i)
+                return 'agenda'
         elif mode=='source_picker':
-            # 6 行各管一个源，点哪行翻哪行的开关
             for index,box in enumerate(ui.SOURCE_ROWS):
                 if ui.inside(x,y,box): return ('toggle_source',ui.NEWS_LABELS[index][0])
             if 30<=x<202 and 728<=y<777: return 'settings'
             if 214<=x<386 and 728<=y<777: return 'pair'
-        elif mode=='photo_picker':
-            for i,box in enumerate(ui.PHOTO_BOXES):
-                if ui.inside(x,y,box) and i<len(self.shown_photos): return ('photo_select',self.shown_photos[i]['id'])
-            if 670<=y<710:
-                if 30<=x<182: return 'photo_prev'
-                if 418<=x<570: return 'photo_next'
-            if 728<=y<777:
-                if 30<=x<202: return 'settings'
-                if 214<=x<386: return 'pair'
-        elif mode=='module':
-            if 670<=y<710:
-                if 30<=x<182: return 'module_prev'
-                if 418<=x<570: return 'module_next'
-            if 728<=y<777:
-                if 30<=x<202: return 'dashboard'
-                if 214<=x<386: return 'pair'
-                if 398<=x<570: return 'panel_refresh'
         elif mode=='news_history':
             if 30<=x<570 and 125<=y<635:
                 index=(y-125)//85
@@ -968,32 +794,23 @@ class Application:
                 if 30<=x<182 and self.news_list_page>0: return 'history_prev'
                 if 418<=x<570 and self.news_list_page+1<self.news_list_total: return 'history_next'
             if 30<=x<202 and 728<=y<777: return 'dashboard'
-        elif mode=='pomodoro':
-            if self.pomodoro.state=='idle':
-                if ui.inside(x,y,ui.POMO_MINUS): return 'pomodoro_less'
-                if ui.inside(x,y,ui.POMO_PLUS): return 'pomodoro_more'
-            if 728<=y<777:
-                if 30<=x<202: return 'dashboard'
-                if 214<=x<386 and self.pomodoro.state!='done': return 'pomodoro_toggle'
-                if 398<=x<570 and self.pomodoro.state!='idle': return 'pomodoro_reset'
         elif mode in ('todos','agenda'):
             if 30<=x<570 and 125<=y<635:
                 index=(y-125)//85
                 if mode=='todos' and index<len(self.shown_todos):
                     item=self.shown_todos[index]
                     if x<80: return ('todo_state',item['id'],'0' if item.get('done') else '1',self.shown_revision)
-                    return ('todo_edit',item['id'])
+                    return 'todos'
                 if mode=='agenda' and index<len(self.shown_events): return ('event',index)
             if 670<=y<710:
                 if 30<=x<182 and self.list_page>0: return 'page_prev'
                 if 418<=x<570 and self.list_page+1<self.list_total: return 'page_next'
             if 728<=y<777:
                 if 30<=x<202: return 'calendar' if mode=='agenda' and self.agenda_day else 'dashboard'
-                if 214<=x<386: return 'todo_editor' if mode=='todos' else 'editor'
                 if 398<=x<570 and mode=='agenda': return 'calendar'
         elif mode=='calendar':
-            if 30<=x<569 and 165<=y<621:
-                day=ui.month_days(self.calendar_year,self.calendar_month)[(y-165)//76][(x-30)//77]
+            if 30<=x<569 and 155<=y<611:
+                day=ui.month_days(self.calendar_year,self.calendar_month)[(y-155)//76][(x-30)//77]
                 if day: return ('day',f'{self.calendar_year:04d}-{self.calendar_month:02d}-{day:02d}')
             if 660<=y<707:
                 if 30<=x<202: return 'month_prev'
@@ -1001,7 +818,6 @@ class Application:
                 if 398<=x<570: return 'month_next'
             if 728<=y<777:
                 if 30<=x<202: return 'dashboard'
-                if 214<=x<386: return 'editor'
                 if 398<=x<570: return 'agenda'
         elif mode=='weather' and 728<=y<777:
             if 30<=x<202: return 'dashboard'
@@ -1015,9 +831,6 @@ class Application:
             if self.wifi_busy: return None
             if ui.inside(x,y,ui.WIFI_SCAN): return 'wifi_scan'
             if ui.inside(x,y,ui.WIFI_TOGGLE): return 'wifi_toggle'
-            if ui.inside(x,y,ui.WIFI_MANUAL): return 'wifi_manual'
-            for i,box in enumerate(ui.WIFI_LIST_BOXES):
-                if ui.inside(x,y,box) and i<len(self.wifi_networks): return ('wifi_select',i)
         elif mode=='pair' and 728<=y<777 and 30<=x<570: return 'dashboard'
         elif mode=='news':
             if 516<=x<580 and 8<=y<62 and self.news_item and self.news_item.get('source')=='微博热搜': return 'weibo_detail_refresh'
@@ -1027,44 +840,21 @@ class Application:
                 if 398<=x<570: return 'news_next'
         elif mode=='event' and 728<=y<777:
             if 30<=x<202: return 'event_back'
-            if 214<=x<386: return 'event_edit'
             if 398<=x<570: return 'event_delete'
         return None
 
     def frame(self,capture=False):
-        if self.mode=='form' and self.form: return native_input.render(self.form)
         if self.mode=='pair': return self.pair_image()
-        if self.mode=='pomodoro': return ui.render_pomodoro(self.pomodoro.view())
         config,state=self.snapshot()
         current=now()
         time_format=self.preferences().get('time_format','24')
         if self.mode=='screensaver':
-            if config['settings'].get('sleep_display')=='photo':
-                try: photo=self.modules.photo_path(config['settings'].get('standby_photo',''))
-                except ValueError: photo=None
-                if photo: return ui.render_sleep_photo(photo,self.system_sleeping or self.system_suspend_pending)
             state['system_sleep']=self.system_sleeping or self.system_suspend_pending
             return ui.render_screensaver(config,state,self.standby_moment if self.system_sleeping else current,power_available=self.power_available)
-        if self.mode=='module_picker': return ui.render_module_picker(config)
         if self.mode=='source_picker': return ui.render_source_picker(config)
-        if self.mode=='photo_picker':
-            photos=self.modules.photos()
-            total=max(1,(len(photos)+3)//4); page=min(self.photo_page,total-1)
-            selected=photos[page*4:page*4+4]
-            paths={}
-            for row in selected:
-                try: paths[row['id']]=self.modules.photo_path(row['id'])
-                except ValueError: pass
-            if capture:
-                self.photo_page=page; self.photo_pages=total; self.shown_photos=copy.deepcopy(selected)
-            return ui.render_photo_picker(selected,paths,config,self.photo_target,page,total,self.photo_message)
-        if self.mode=='module':
-            image,total=modules.detail_image(state['panel'],self.module_page)
-            if capture: self.module_pages=total
-            return image
         if self.mode=='settings':
             status,_,_,_=self.wifi_view()
-            return ui.render_settings(config,state,status,power_available=self.power_available,page=self.settings_page,photos=self.modules.photos())
+            return ui.render_settings(config,state,status,power_available=self.power_available,page=self.settings_page)
         if self.mode=='wifi':
             status,networks,busy,message=self.wifi_view()
             return ui.render_wifi(status,networks,busy,message)
@@ -1073,12 +863,12 @@ class Application:
         if self.mode=='event' and self.event_item:
             return render_event_detail(self.event_item,self.event_confirm,message=self.event_message,time_format=time_format)
         if self.mode=='news_history':
-            feed=state['panel'].get('items',[]) if state['panel']['kind'] in ('news','weibo') else state['news']
+            feed=state['news']
             selected,page,total=ui.page_slice(feed,self.news_list_page)
             if capture:
                 self.news_list_page=page; self.news_list_total=total
                 self.shown_news=copy.deepcopy(selected)
-            return ui.render_news_history(feed,page,state.get('news_refreshing',False),time_format=time_format,title=state['panel']['title'],history=state['panel']['kind']!='weibo')
+            return ui.render_news_history(feed,page,state.get('news_refreshing',False),time_format=time_format,title='热点资讯',history=True)
         if self.mode=='weather': return ui.render_weather(state,current,time_format=time_format)
         if self.mode=='calendar': return ui.render_calendar(config,self.calendar_year,self.calendar_month,current)
         if self.mode in ('todos','agenda'):
@@ -1102,13 +892,9 @@ class Application:
             state.update(weather=None,news=[],news_at=None,news_error='资讯暂不可用')
             result=render(config,state,current=current)
         if capture:
-            feed=state['panel'].get('items',[])[:10 if state['panel']['kind']=='weibo' else 5] if state['panel']['kind'] in ('news','weibo') else news_items(state.get('news'))
-            if state['panel']['kind'] in ('news','weibo'): shown=feed
-            else:
-                # 首页只显示当前轮播页的 6 条，点击序号要对应屏幕上那一条
-                shown=ui.enabled_news(config,feed)[carousel_page*per:(carousel_page+1)*per]
+            shown=ui.enabled_news(config,feed)[carousel_page*per:(carousel_page+1)*per]
             self.shown_news=copy.deepcopy(shown)
-            self.shown_events=copy.deepcopy(future_events(config,current)[:5])
+            self.shown_events=copy.deepcopy(future_events(config,current)[:4])
             self.shown_todos=copy.deepcopy(ui.todo_items(config,False)[:3])
             self.shown_revision=config['revision']
         return result
@@ -1127,8 +913,6 @@ class Application:
             self.restart_update=True; self.stop.set(); return
         if self.updating: return
         if action=='quit':
-            # 右下角箭头 = 回到 Kindle 原厂桌面：先把原生界面恢复并切到主页，再结束进程。
-            # 结束进程本身不重启系统；看起来像重启是因为 lab126_gui 必须先停后启。
             if self.device:
                 try: self.device.go_home()
                 except Exception: LOG.exception('HOME_OPEN_ERROR')
@@ -1139,7 +923,6 @@ class Application:
         if action=='system_sleep':
             if self.protected_mode():
                 if self.power: self.power.wake(); self.power.maintain(True,force=True)
-                if self.pomodoro.view()['state']=='running': self.mode='pomodoro'
                 if self.device: self.device.force_full=True
                 self.redraw.set(); return
             if self.mode=='screensaver': self.system_sleeping=True; self.system_suspend_pending=False
@@ -1149,22 +932,11 @@ class Application:
             self.leave_standby(system=True)
             if self.device: self.device.force_full=True
             self.redraw.set(); return
-        if (self.pomodoro.view()['state']=='running' and action not in
-                ('pomodoro','pomodoro_toggle','pomodoro_reset','pomodoro_less','pomodoro_more','wifi_changed')):
-            self.mode='pomodoro'; self.redraw.set(); return
         if action=='power_toggle': self.toggle_standby(); return
         if self.mode=='screensaver': return
         if action=='wifi_changed': self.redraw.set(); return
         if action=='standby': self.enter_standby(); return
         self.note_activity()
-        if isinstance(action,tuple) and action[0]=='select_module':
-            old=self.store.read()
-            try: new=self.store.change(old['revision'],'setting',dict(key='panel_module',value=action[1]))
-            except (ValueError,Conflict): return
-            self.mode=self.module_return; self.settings_changed(old,new); return
-        if action=='module_picker':
-            self.module_return='settings' if self.mode=='settings' else 'dashboard'
-            self.mode='module_picker'; self.redraw.set(); return
         if action=='source_picker':
             self.mode='source_picker'; self.redraw.set(); return
         if isinstance(action,tuple) and action[0]=='toggle_source':
@@ -1173,7 +945,6 @@ class Application:
             except (ValueError,Conflict): return
             self.settings_changed(old,new); return
         if action=='cycle_carousel':
-            # 设备上点一下就在 15/30/45/60/90/120 秒之间轮换；想填任意秒数用手机后台
             steps=ui.CAROUSEL_STEPS; now_value=int(self.preferences().get('carousel_seconds',30))
             following=next((step for step in steps if step>now_value),steps[0])
             old=self.store.read()
@@ -1183,59 +954,6 @@ class Application:
         if isinstance(action,tuple) and action[0]=='settings_tab':
             if action[1] in ui.SETTINGS_TABS: self.settings_page=action[1]
             self.redraw.set(); return
-        if isinstance(action,tuple) and action[0]=='photos':
-            self.photo_target=action[1]; self.photo_page=0; self.photo_message=''
-            self.mode='photo_picker'; self.redraw.set(); return
-        if action in ('photo_prev','photo_next'):
-            self.photo_page=max(0,min(self.photo_pages-1,self.photo_page+(-1 if action=='photo_prev' else 1)))
-            self.photo_message=''; self.redraw.set(); return
-        if isinstance(action,tuple) and action[0]=='photo_select':
-            old=self.store.read()
-            try:
-                with self.modules.lock:
-                    self.modules.photo_path(action[1])
-                    changes={'panel_photo':action[1],'panel_module':'photo'} if self.photo_target=='panel' else {'standby_photo':action[1],'sleep_display':'photo'}
-                    new=self.store.change(old['revision'],'settings',dict(settings=changes))
-                self.mode='settings'; self.settings_changed(old,new)
-            except (ValueError,Conflict):
-                self.photo_message='图片或设置已更新，请重新选择。'; self.redraw.set()
-            return
-        if action=='panel_detail':
-            kind=modules.selected(self.store.read())
-            self.news_list_page=0; self.module_page=0
-            self.mode='news_history' if kind in ('finance','news','weibo') else 'module'
-            self.redraw.set(); return
-        if action in ('module_prev','module_next'):
-            self.module_page=max(0,min(self.module_pages-1,self.module_page+(-1 if action=='module_prev' else 1)))
-            self.redraw.set(); return
-        if action=='panel_refresh':
-            kind=modules.selected(self.store.read())
-            if kind=='finance': action='refresh_news'
-            elif kind in ('news','weibo','usage'): self.module_wake.set(); self.redraw.set(); return
-            elif kind=='photo': self.mode='module'; self.redraw.set(); return
-            else: self.mode='module'; self.redraw.set(); return
-        if self.mode=='form' and action=='dashboard' and self.form:
-            self.form.message='正在填写内容，请先保存或取消。'
-            self.redraw.set()
-            return
-        if action=='city_editor':
-            config=self.store.read()
-            self.form_return='settings'
-            self.form=native_input.NativeForm('city',config['revision'],{'title':config.get('city','')})
-            self.mode='form'; self.redraw.set(); return
-        if action=='wifi':
-            self.mode='wifi'; self.start_wifi_operation('scan'); self.redraw.set(); return
-        if action in ('wifi_scan','wifi_toggle'):
-            self.start_wifi_operation('scan' if action=='wifi_scan' else 'toggle'); return
-        if action=='wifi_manual' or (isinstance(action,tuple) and action[0]=='wifi_select'):
-            if self.wifi_busy: return
-            entry=None
-            if isinstance(action,tuple):
-                if action[1]>=len(self.wifi_networks): return
-                entry={'title':self.wifi_networks[action[1]].get('ssid',''),'note':''}
-            self.form_return='wifi'
-            self.form=native_input.NativeForm('wifi',0,entry)
-            self.mode='form'; self.redraw.set(); return
         if isinstance(action,tuple) and action[0] in ('setting','setting_value','setting_cycle'):
             key=action[1]
             current=self.store.read()
@@ -1248,9 +966,6 @@ class Application:
                 try: index=choices.index(settings.get(key))
                 except ValueError: index=-1
                 value=choices[(index+1)%len(choices)]
-            if key=='sleep_display' and value=='photo':
-                try: self.modules.photo_path(settings.get('standby_photo',''))
-                except ValueError: self.handle_action(('photos','standby')); return
             try: self.change_setting(key,value)
             except (Conflict,ValueError):
                 self.config=self.store.read(); self.redraw.set()
@@ -1258,14 +973,6 @@ class Application:
         if action=='calendar_today':
             self.calendar_year,self.calendar_month=now().year,now().month
             self.agenda_day=None; self.mode='calendar'; self.redraw.set(); return
-        if action in ('pomodoro','pomodoro_toggle','pomodoro_reset','pomodoro_less','pomodoro_more'):
-            if action=='pomodoro':
-                self.mode='pomodoro'
-            elif action=='pomodoro_toggle': self.pomodoro.toggle()
-            elif action=='pomodoro_reset': self.pomodoro.reset()
-            else: self.pomodoro.adjust(-1 if action=='pomodoro_less' else 1)
-            if self.pomodoro.view()['state']=='running': self.mode='pomodoro'
-            self.redraw.set(); return
         if action=='news_history':
             self.news_list_page=0; self.mode='news_history'; self.redraw.set(); return
         if action in ('history_prev','history_next') and self.mode=='news_history':
@@ -1277,26 +984,7 @@ class Application:
             self.mode=target; self.news_return=target
             self.news_item=None; self.news_page=0
             self.redraw.set(); return
-        if action in ('editor','todo_editor','event_edit') or (isinstance(action,tuple) and action[0]=='todo_edit'):
-            kind='todo' if action=='todo_editor' or isinstance(action,tuple) else 'event'
-            entry=None
-            config=self.store.read()
-            revision=config['revision']
-            if action=='event_edit':
-                if self.event_confirm or self.event_message or not self.event_item: return
-                entry=self.event_item
-                revision=self.event_revision
-            elif isinstance(action,tuple):
-                entry=next((item for item in self.shown_todos if item['id']==action[1]),None)
-                if entry is None: return
-                revision=self.shown_revision
-            self.form_return=self.event_return if self.mode=='event' else self.mode
-            self.form=native_input.NativeForm(kind,revision,entry,self.agenda_day)
-            self.mode='form'
-            self.redraw.set()
-        elif isinstance(action,tuple) and action[0]=='form' and self.mode=='form':
-            self.form_action(action[1])
-        elif isinstance(action,tuple) and action[0]=='todo_state':
+        if isinstance(action,tuple) and action[0]=='todo_state':
             try:
                 self.store.change(action[3],'todo_state',dict(id=action[1],done=action[2]))
                 self.todo_message=''
@@ -1325,7 +1013,6 @@ class Application:
                     self.open_weibo_detail(self.news_item); return
                 body=self.news_item.get('content') or self.news_item.get('name') or ''
                 if self.news_item.get('source')=='GitHub中文':
-                    # 仓库条目：点进去先看到仓库全名和链接，下面才是这个仓库是干什么的中文介绍
                     body=self.news_item.get('name','')+'\n'+self.news_item.get('url','')+'\n\n'+body
                 self.news_pages=paginate(body,size=24,per_page=16,max_pages=DETAIL_MAX_PAGES)
                 self.news_page=0; self.mode='news'; self.redraw.set()
@@ -1377,54 +1064,6 @@ class Application:
             if action=='agenda': self.agenda_day=None
             self.redraw.set()
 
-    def form_action(self,action):
-        form=self.form
-        op,value=action
-        if op=='cancel':
-            if form.dirty and not form.cancel_confirm:
-                form.cancel_confirm=True; form.delete_confirm=False
-                form.message='内容未保存；再点左下角叉号放弃。'
-            else: self.mode=self.form_return; self.form=None
-        elif op in ('save','delete'):
-            if op=='save' and form.composition:
-                form.message='请先点候选字，完成拼音输入后保存。'
-            elif op=='delete' and not form.delete_confirm:
-                form.delete_confirm=True; form.cancel_confirm=False
-                form.message='再点右上角勾号，确认删除这条内容。'
-            else:
-                if form.kind=='wifi' and op=='save':
-                    try:
-                        form.validate()
-                        ssid=form.values['title']; password=form.values['note']
-                        self.mode='wifi'; self.form=None
-                        self.start_wifi_operation('connect',ssid,password)
-                    except ValueError as error: form.message=str(error)
-                    self.redraw.set(); return
-                operation='city' if form.kind=='city' else ('todo_' if form.kind=='todo' else '')+op
-                values={'city':form.values['title'].strip()} if form.kind=='city' else dict(form.values,id=form.identity)
-                try:
-                    if op=='save': form.validate()
-                    try: self.store.change(form.revision,operation,values)
-                    except Conflict:
-                        # Another item may have changed while this draft was open.
-                        # Retry only when this item's original fields still match.
-                        current=self.store.read()
-                        entries=current['todos'] if form.kind=='todo' else current['events']
-                        existing=next((e for e in entries if e['id']==form.identity),None)
-                        unchanged=existing is not None and all(str(existing.get(k,''))==v for k,v in form.original.items())
-                        if not form.identity or (op=='save' and unchanged):
-                            self.store.change(current['revision'],operation,values)
-                        else: raise
-                    self.config=self.store.read()
-                    if form.kind=='city': self.weather_wake.set()
-                    self.mode=self.form_return; self.form=None
-                except Conflict:
-                    form.message='此条内容已被修改或删除；草稿保留，请核对。'
-                    form.conflict=True
-                except ValueError as error: form.message=str(error)
-                except OSError: form.message='暂未保存，请检查存储；草稿仍保留。'
-        else: form.action(action)
-        self.redraw.set()
 
     def storage_available(self):
         try: return (self.data/'agenda.json').exists()
@@ -1447,7 +1086,6 @@ class Application:
 
     def display_loop(self):
         previous_minute=None
-        previous_timer=None
         previous_mode=None
         next_cache_prune=0
         next_idle_check=0
@@ -1475,14 +1113,6 @@ class Application:
                 if self.mode=='dashboard': self.news_carousel_at=time.monotonic()
                 previous_mode=self.mode
             if not self.standby.is_set():
-                if self.pomodoro.tick():
-                    self.note_activity()  # Show completion before restarting the idle countdown.
-                    self.redraw.set()
-                timer=self.pomodoro.view()
-                timer_stamp=(timer['state'],math.ceil(timer['remaining']/(15 if self.mode=='pomodoro' else 60)))
-                if timer_stamp!=previous_timer:
-                    if self.mode in ('dashboard','pomodoro'): self.redraw.set()
-                    previous_timer=timer_stamp
                 # 首页热点资讯轮播：停够设定秒数就翻下一页，翻到底回到第 1 页
                 if self.mode=='dashboard' and self.news_carousel_total>1:
                     gap=max(5,int(self.preferences().get('carousel_seconds',30)))
@@ -1502,7 +1132,7 @@ class Application:
                     next_idle_check=time.monotonic()+1
             moment=now()
             stamp=self.display_stamp(moment)
-            modes=('dashboard','pair','news','news_history','pomodoro','event','weather','todos','agenda','calendar','form','settings','wifi','screensaver','module','module_picker','source_picker','photo_picker')
+            modes=('dashboard','pair','news','news_history','event','weather','todos','agenda','calendar','settings','wifi','screensaver','source_picker')
             if self.mode in modes and (stamp!=previous_minute or self.redraw.is_set()):
                 try:
                     self.drawing=True
@@ -1592,7 +1222,7 @@ class Application:
                 # Windows/phone clients may see a reset instead of the error.
                 try:
                     size=int(self.headers.get('Content-Length','0'))
-                    if 0<size<=modules.MAX_UPLOAD:
+                    if 0<size<=32768:
                         self.connection.settimeout(2); self.rfile.read(size)
                 except (ValueError,OSError): pass
                 return self.reply(code,payload,kind)
@@ -1603,10 +1233,9 @@ class Application:
                 query=urllib.parse.parse_qs(parsed.query)
                 try:
                     path=parsed.path
-                    manager_pages={'/manage':phone.home,'/modules':phone.module_page,'/settings':phone.settings_page,'/photos':phone.photos_page}
+                    manager_pages={'/manage':phone.home,'/settings':phone.settings_page}
                     for route,view in manager_pages.items():
                         if path==prefix+route: return self.reply(200,view(app,prefix,query.get('message',[''])[0][:180]))
-                    if path==prefix+'/manager.js': return self.reply(200,phone.SCRIPT.encode('utf-8'),'text/javascript; charset=utf-8')
                     if path==prefix+'/manager-state.json':
                         info=dict(csrf=app.csrf,build=BUILD)
                         return self.reply(200,json.dumps(info).encode(),'application/json')
@@ -1614,18 +1243,11 @@ class Application:
                         info=app.power.probe() if app.power else {'backend':'unavailable'}
                         info=dict(info,build=BUILD,mode=app.mode,protected=app.protected_mode())
                         return self.reply(200,json.dumps(info).encode(),'application/json')
-                    if path.startswith(prefix+'/photos/'):
-                        identity=path[len(prefix+'/photos/'):]
-                        if not re.fullmatch(r'[a-f0-9]{24}\.png',identity): return self.reply(404,b'Not found','text/plain')
-                        try: photo=app.modules.photo_path(identity[:-4])
-                        except ValueError: return self.reply(404,b'Not found','text/plain')
-                        return self.reply(200,photo.read_bytes(),'image/png')
                     if parsed.path==prefix+'/status.json':
                         config=app.store.read()
                         with app.lock:
                             status=dict(native=bool(app.device),mode=app.mode,revision=config['revision'],events=len(config['events']),todos=len(config['todos']),pending_todos=len(ui.todo_items(config,False)),weather_at=app.state.get('weather_at'),weather_error=app.state.get('error',''),news_at=app.state.get('news_at'),news_count=len(ui.enabled_news(config,news_items(app.state.get('news')))),news_error=app.state.get('news_error',''),python=sys.version.split()[0],build=BUILD)
-                            status.update(battery=app.state.get('battery'),charging=app.state.get('charging'),pomodoro=app.pomodoro.view(),settings=config['settings'],standby=app.standby.is_set(),power_key=app.power_available)
-                            status['panel']=app.modules.view(config)
+                            status.update(battery=app.state.get('battery'),charging=app.state.get('charging'),settings=config['settings'],standby=app.standby.is_set(),power_key=app.power_available)
                             status['power']=app.power.diagnostics() if app.power else {'backend':'unavailable'}
                         display=app.data/'status.json'
                         update_result=app.data/'update-result.json'
@@ -1704,7 +1326,7 @@ class Application:
                 if urllib.parse.urlsplit(self.path).path==prefix+'/update':
                     return self.receive_update()
                 if app.updating: return self.reply(503,b'Updating','text/plain')
-                if urllib.parse.urlsplit(self.path).path in (prefix+'/manage-action',prefix+'/photo-upload',prefix+'/codex-usage'):
+                if urllib.parse.urlsplit(self.path).path==prefix+'/manage-action':
                     return self.receive_manager()
                 if not self.valid_path() or urllib.parse.urlsplit(self.path).path!=prefix+'/action': return self.reply(404,b'Not found','text/plain')
                 origin=self.headers.get('Origin')
@@ -1737,7 +1359,6 @@ class Application:
                     app.config=app.store.change(values.get('revision','-1'),action,values)
                     app.redraw.set()
                     if app.standby.is_set(): app.requests.put('standby_refresh')
-                    if action=='city': app.weather_wake.set()
                     if action=='setting' and values.get('key','').startswith('news_'): app.news_wake.set()
                     if action=='setting' and values.get('key')=='weather_interval': app.weather_wake.set()
                     query={'message':'已保存，Kindle 会自动更新。'}
@@ -1754,45 +1375,22 @@ class Application:
                 if origin and urllib.parse.urlsplit(origin).netloc!=self.headers.get('Host'): return self.reject_post(403,b'{"error":"Origin rejected"}','application/json')
                 path=urllib.parse.urlsplit(self.path).path
                 try:
-                    maximum=modules.MAX_UPLOAD if path.endswith('/photo-upload') else 32768
+                    maximum=32768
                     size=int(self.headers.get('Content-Length','0'))
                     if not 0<size<=maximum: return fail(413,'上传内容过大或为空。')
-                    binary=path!=prefix+'/manage-action'
-                    if binary and not hmac.compare_digest(self.headers.get('X-CSRF-Token','').encode(),app.csrf.encode()): return self.reject_post(403,json.dumps(dict(error='页面已过期，请重新打开。'),ensure_ascii=False).encode('utf-8'),'application/json; charset=utf-8')
                     body=self.rfile.read(size)
                     if len(body)!=size: return fail(400,'上传不完整。')
-                    if path==prefix+'/photo-upload':
-                        identity=app.modules.add_photo(body,urllib.parse.unquote(self.headers.get('X-Photo-Name','图片')))
-                        return self.reply(201,json.dumps(dict(id=identity)).encode(),'application/json')
-                    if path==prefix+'/codex-usage':
-                        app.modules.import_codex(json.loads(body.decode('utf-8')))
-                        app.redraw.set()
-                        return self.reply(200,b'{"saved":true}','application/json')
                     values={k:v[0] for k,v in urllib.parse.parse_qs(body.decode('utf-8'),keep_blank_values=True).items()}
                     if not hmac.compare_digest(values.get('csrf','').encode(),app.csrf.encode()): return fail(403,'页面已过期，请重新打开。')
-                    old=app.store.read(); action=values.get('action'); updates={}; target='/modules'; message='已保存，Kindle 会自动更新。'
-                    if action=='module': updates={k:values.get(k) for k in ('panel_module','module_interval')}
-                    elif action=='settings':
-                        updates={k:values.get(k) for k in ('time_format','weather_interval','full_refresh','idle_minutes','standby_wifi','sleep_display','carousel_seconds')+NEWS_SETTINGS}
+                    old=app.store.read(); action=values.get('action'); updates={}; target='/settings'; message='已保存，Kindle 会自动更新。'
+                    if action=='settings':
+                        updates={k:values.get(k) for k in ('time_format','weather_interval','full_refresh','idle_minutes','standby_wifi','news_interval','carousel_seconds')+NEWS_SETTINGS}
+                        # 部分表单只提交改动过的字段；未提交的键保持原值，不要把 None 写进设置。
+                        updates={k:v for k,v in updates.items() if v is not None}
                         # 轮播秒数留空 = 保持当前值不动，避免误填空字符串导致保存失败
                         if not str(updates.get('carousel_seconds','') or '').strip(): updates.pop('carousel_seconds',None)
-                        target='/settings'
-                        if updates['sleep_display']=='photo' and not old['settings'].get('standby_photo'): raise ValueError('请先在图片库选一张待机图片。')
-                    elif action=='photo_select':
-                        identity=values.get('id',''); app.modules.photo_path(identity)
-                        if values.get('target')=='panel': updates=dict(panel_photo=identity,panel_module='photo')
-                        elif values.get('target')=='standby': updates=dict(standby_photo=identity,sleep_display='photo')
-                        else: raise ValueError('图片用途无效。')
-                        target='/photos'
-                    elif action=='photo_delete':
-                        if int(values.get('revision',-1))!=old['revision']: raise Conflict('设置已更新，请刷新页面。')
-                        app.modules.delete_photo(values.get('id',''),old); target='/photos'
-                    elif action=='deepseek_key': app.modules.save_key(values.get('api_key','')); app.module_wake.set()
-                    elif action=='remove_deepseek_key': app.modules.save_key('',remove=True); app.redraw.set()
                     elif action=='refresh':
-                        if not app.standby.is_set():
-                            if modules.selected(old)=='finance': app.news_wake.set()
-                            else: app.module_wake.set()
+                        if not app.standby.is_set(): app.news_wake.set()
                         message='已请求更新，请稍后刷新本页。'
                     elif action in ('wifi_scan','wifi_connect'):
                         if not app.wifi: raise ValueError('此设备不支持 Wi-Fi 配置。')
@@ -1802,15 +1400,13 @@ class Application:
                             app.wifi._validate(ssid,password)
                             app.start_wifi_operation('connect',ssid,password)
                         else: app.start_wifi_operation('scan')
-                        target='/settings'; message='正在处理 Wi-Fi，稍后刷新状态查看结果。'
+                        message='正在处理 Wi-Fi，稍后刷新状态查看结果。'
                     elif action=='standby':
-                        if app.protected_mode(): raise ValueError('请先结束或暂停番茄钟，并保存正在填写的内容。')
-                        app.requests.put('standby'); target='/settings'; message='已请求待机，按 Kindle 电源键可唤醒。'
+                        if app.protected_mode(): raise ValueError('请先保存正在填写的内容。')
+                        app.requests.put('standby'); message='已请求待机，按 Kindle 电源键可唤醒。'
                     else: raise ValueError('未知操作。')
                     if updates:
-                        payload=dict(settings=updates)
-                        if action=='settings': payload['city']=values.get('city','')
-                        new=app.store.change(values.get('revision',-1),'settings',payload)
+                        new=app.store.change(values.get('revision',-1),'settings',dict(settings=updates))
                         app.settings_changed(old,new)
                     location=prefix+target+'?'+urllib.parse.urlencode(dict(message=message))
                     return self.reply(303,b'',location=location)
@@ -1826,7 +1422,7 @@ class Application:
     def run(self,port=PORT):
         server=ThreadingHTTPServer(('0.0.0.0' if self.device else '127.0.0.1',port),self.handler())
         server.daemon_threads=True
-        for target in (server.serve_forever,self.weather_loop,self.news_loop,self.module_loop,self.network_loop):
+        for target in (server.serve_forever,self.weather_loop,self.news_loop,self.network_loop):
             threading.Thread(target=target,daemon=True).start()
         if self.device:
             def touch():
@@ -1845,7 +1441,6 @@ class Application:
         try: self.display_loop()
         finally:
             self.stop.set(); self.weather_wake.set(); self.news_wake.set(); self.network_wake.set()
-            self.module_wake.set()
             if self.system_sleeping and self.power: self.power.wake()
             if self.power: self.power.close()
             self.restore_standby_wifi(background=False)
@@ -1863,53 +1458,47 @@ def main():
         application=Application(native=False)
         image=application.frame()
         assert image.size==(600,800) and image.mode=='L'
-        for mode in ('todos','agenda','calendar','weather','news_history','pomodoro','settings','wifi','screensaver','module_picker','source_picker','module','photo_picker'):
+        for mode in ('todos','agenda','calendar','weather','news_history','settings','wifi','screensaver','source_picker'):
             application.mode=mode
             assert application.frame().size==(600,800) and application.frame().mode=='L'
         for page in ui.SETTINGS_TABS:
             application.mode='settings'; application.settings_page=page
             assert application.frame().size==(600,800)
-        for kind in ('event','city','wifi'):
-            assert native_input.render(native_input.NativeForm(kind,0)).size==(600,800)
-        assert native_input.pinyin_candidates('nihao')
+        # 深圳市气象局数据文件解析与天气图标分类（离线，不联网）
+        sample='try{ var SZ121_szOssmo = {"date":"2026-11-30 15:12","t":26.0,"u":59}; }catch(e){}'
+        assert sz_weather.extract(sample,'SZ121_szOssmo')['t']==26.0
+        assert sz_weather.condition_kind('多云间晴天')=='partly'
+        assert sz_weather.wind_direction(90)=='东风'
         assert ui.clock_text(datetime(2026,10,24,14,30,tzinfo=TZ),'12')=='02:30 PM'
         assert ui.event_time('14:30','12')=='02:30 PM'
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
-            photo_root=Path(folder)/'photo-check'; (photo_root/'data').mkdir(parents=True)
-            photo_manager=modules.ModuleManager(photo_root)
-            pixels=io.BytesIO(); Image.new('RGB',(90,120),'white').save(pixels,'PNG')
-            identity=photo_manager.add_photo(pixels.getvalue(),'check.png')
-            assert ui.render_sleep_photo(photo_manager.photo_path(identity),True).size==(600,800)
-            photo_manager.delete_photo(identity,{'settings':{}})
-            # Boot preflight must not conflict with or change a persisted active timer.
-            application.pomodoro=Pomodoro(Path(folder)/'pomodoro.json')
             application.mode='dashboard'; application.handle_action('standby')
             assert application.mode=='screensaver' and application.standby.is_set()
             assert application.frame().size==(600,800)
             application.handle_action('power_toggle')
             assert application.mode=='dashboard' and not application.standby.is_set()
             path=Path(folder)/'agenda.json'
-            atomic_json(path,dict(token='self-test',revision=0,events=[],todos=[],city=''))
+            atomic_json(path,dict(token='self-test',revision=0,events=[],todos=[]))
             store=Store(path)
             changed=store.change(0,'setting',dict(key='time_format',value='12'))
             assert changed['settings']['time_format']=='12'
             assert store.read()['settings']['time_format']=='12'
-            # 逐个关掉 6 个源，确认 enabled_news 真的把它们过滤掉了（GitHub 的 source 是「GitHub中文」）
             revision=1
             for key in NEWS_SETTINGS:
                 store.change(revision,'setting',dict(key=key,value=False)); revision+=1
             every=[dict(name='x',source=label) for _,label in ui.NEWS_LABELS]
             assert not ui.enabled_news(store.read(),every)
-            # 再打开一个，只有它应该回来
             store.change(revision,'setting',dict(key='news_gitcn',value=True))
             assert [row['source'] for row in ui.enabled_news(store.read(),every)]==['GitHub中文']
-            # 废弃的设置键在读取时被自动清理（原东方财富已随源删除而失效，改为通用校验）
             raw=json.loads(path.read_text(encoding='utf-8'))
             raw.setdefault('settings',{})['news_removed_demo']=True
+            raw['settings'].pop('news_interval',None)
+            raw['settings']['module_interval']=60
             atomic_json(path,raw)
-            assert 'news_removed_demo' not in store.read()['settings']
-            # 轮播秒数的范围校验
+            cleaned=store.read()
+            assert 'news_removed_demo' not in cleaned['settings']
+            assert cleaned['settings']['news_interval']==60
             assert setting_value('carousel_seconds','45')==45
         import PIL, qrcode
         assert qrcode.make('Kindle standalone self-test').convert('L').width>0
